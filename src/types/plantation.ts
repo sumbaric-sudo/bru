@@ -103,6 +103,12 @@ export interface PendingApprovalSession {
   requestedAtIso: string;
 }
 
+export interface CloudAuthUser {
+  uid: string;
+  displayName: string;
+  email: string | null;
+}
+
 export interface FarmerRegistrationInput {
   displayName: string;
   village: string;

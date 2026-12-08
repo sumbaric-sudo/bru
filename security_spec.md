@@ -3,8 +3,8 @@
 ## 1. Data Invariants
 1. A cooperative member (`anggota`) can read, list, create, update, and delete ONLY their own `transactions`, `harvestBlocks`, `keyVaults`, and `users/{uid}` documents (`memberId == request.auth.uid`).
 2. A member (`anggota`) can NEVER read or list another member's `transactions`, `harvestBlocks`, `keyVaults`, or `users/{otherUid}` documents.
-3. Cooperative managers (`pengurus`, verified via `/coopManagers/{request.auth.uid}` or verified admin email `pebriadriaantoprasetia@mail.ugm.ac.id` with `email_verified == true`) can read/list all cooperative member profiles, keyVaults, harvestBlocks, and transactions for transparent oversight, and manage `/coopManagers`.
-4. A member CANNOT self-assign `role: "pengurus"` during profile creation or update—only `'anggota'` is allowed on self-registration unless verified in `/coopManagers` or admin email.
+3. Cooperative managers (`pengurus`, verified via `/coopManagers/{request.auth.uid}` or verified admin email `pebriprasetia9@gmail.com` with `email_verified == true`) can read/list all cooperative member profiles, keyVaults, harvestBlocks, and transactions for transparent oversight, and manage `/coopManagers`.
+4. A member CANNOT self-assign `role: "pengurus"` or `approvalStatus: "approved"` during profile creation or update—only `'anggota'` with `approvalStatus: 'pending'` is allowed on self-registration unless verified in `/coopManagers` or admin email.
 5. All sensitive transaction inputs (weights, prices, amounts, vendor, notes) and block details MUST be wrapped in `encryptedPayload` (`alg: "AES-256-GCM"`, `iv`, `ciphertext`, `keyVersion`) with strict size bounds and map keys.
 6. All `createdAt` and `updatedAt` timestamps MUST equal `request.time`, and `memberId`/`createdAt` are immutable after creation.
 
@@ -20,4 +20,4 @@
 9. **Payload Type / Size Exhaustion**: Attacker puts 1MB string into `encryptedPayload.ciphertext` or wrong type -> MUST BE DENIED by `.size() <= 16384`.
 10. **PII Leakage**: Member B attempts `get` on `/users/memberA/private/info` -> MUST BE DENIED.
 11. **Manager Registry Forgery**: Regular member attempts to add themselves to `/coopManagers/{uid}` -> MUST BE DENIED.
-12. **KeyVault Hijack**: Member B attempts to read or overwrite `/keyVaults/memberA` -> MUST BE DENIED.
+12. **Self-Approval Bypass**: Farmer creates/updates `/users/{uid}` setting `approvalStatus: "approved"` or creates transactions while `pending` -> MUST BE DENIED.

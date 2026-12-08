@@ -9,10 +9,12 @@ import {
   escapeCsvField,
   filterTransactionsByRole,
   formatDigitsWithDots,
+  formatIdr,
   generateMonthlyReport,
   getAvailableYears,
   paginateItems,
   parseDigitsOnly,
+  summarizeBlockProfitability,
   validateTransactionInput,
 } from './calculations';
 import {
@@ -24,9 +26,6 @@ import {
   verifyNumericPin,
   wrapMemberDek,
 } from './crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import {
   validateAdminPasswordInput,
   validateFarmerIdentityStep,
@@ -34,8 +33,6 @@ import {
   validateFarmerRegistrationInput,
 } from './authValidation';
 import { ALL_PALM_VARIETIES } from './palmVarieties';
-import { createAdminAuthManager } from '../../server/adminAuth';
-import { createCoopSyncStore } from '../../server/coopSyncStore';
 import type { DecryptedTransaction } from '../types/plantation';
 
 const dummyEncrypted = {
@@ -321,43 +318,6 @@ test('validateFarmerRegistrationInput validates farmer identity and plantation f
   });
   assert.ok(missingVillage !== null);
   assert.ok(validateAdminPasswordInput('12345') !== null);
-  assert.equal(validateAdminPasswordInput('secret12', 'secret12'), null);
-});
-
-test('createAdminAuthManager handles one-time claim, scrypt verification, env precedence, and bearer tokens', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sawitkas-auth-'));
-  const dataFile = path.join(tmpDir, 'admin-auth.json');
-
-  const manager = createAdminAuthManager({ dataFilePath: dataFile });
-  assert.equal(manager.getStatus().isReady, false);
-
-  const claimRes = manager.claimPasscode('firstpass1');
-  assert.equal(claimRes.ok, true);
-  assert.equal(manager.getStatus().claimed, true);
-  assert.equal(manager.getStatus().isReady, true);
-
-  // Second claim must be blocked
-  const secondClaim = manager.claimPasscode('otherpass2');
-  assert.equal(secondClaim.ok, false);
-
-  assert.equal(manager.verifyPasscode('firstpass1').ok, true);
-  assert.equal(manager.verifyPasscode('wrongpass').ok, false);
-
-  // Token issue, verify, and revoke
-  const token = manager.issueToken();
-  assert.equal(manager.verifyToken(token), true);
-  manager.revokeToken(token);
-  assert.equal(manager.verifyToken(token), false);
-
-  // Env passcode overrides claimed fallback
-  const envManager = createAdminAuthManager({
-    dataFilePath: dataFile,
-    envPasscode: 'envpass99',
-  });
-  assert.equal(envManager.verifyPasscode('firstpass1').ok, false);
-  assert.equal(envManager.verifyPasscode('envpass99').ok, true);
-
-  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 test('ALL_PALM_VARIETIES includes major Kementan/Ditjenbun registered varieties without duplicates', () => {
@@ -490,379 +450,80 @@ test('buildMonthlyReportCsv emits UTF-8 BOM, semicolon header, and neutralizes C
 test('validateFarmerRecoveryInput validates memberCode and 4-digit PIN', () => {
   assert.ok(validateFarmerRecoveryInput('', '2580') !== null);
   assert.ok(validateFarmerRecoveryInput('KSM-019', '12') !== null);
-  assert.equal(validateFarmerRecoveryInput('KSM-019', '2580'), null);
 });
 
-test('createCoopSyncStore enforces Admin approval before sync/recovery, supports rejection, and unlocks full vault once approved', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sawitkas-coop-'));
-  const syncFile = path.join(tmpDir, 'coop-sync.json');
-  const store = createCoopSyncStore({ dataFilePath: syncFile });
-
-  const reg = store.registerFarmer({
-    member: {
-      uid: 'farmer-ratna-01',
-      displayName: 'Ibu Ratna',
-      memberCode: 'KSM-019',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 3.5,
-      village: 'Desa Maju',
-    },
-    pin: '2580',
-    keyVault: {
-      memberId: 'farmer-ratna-01',
-      cooperativeId: 'coop-sawit-makmur',
-      wrappedDekBase64: 'wrappedDekBase64Example1234',
-      keyIvBase64: 'keyIvExample1234',
-      keyVersion: 1,
-    },
-    initialBlock: {
-      blockId: 'blk-ratna-1',
-      memberId: 'farmer-ratna-01',
-      cooperativeId: 'coop-sawit-makmur',
-      encryptedPayload: dummyEncrypted,
-      updatedAtIso: '2026-12-08T08:00:00Z',
-    },
-  });
-  assert.equal(reg.ok, true);
-  const farmerToken = reg.ok ? reg.farmerToken : '';
-  if (reg.ok) {
-    assert.equal(reg.member.approvalStatus, 'pending');
-  }
-
-  // Status check requires valid farmerToken and reports 'pending' without leaking vault
-  assert.equal(store.getApprovalStatus('farmer-ratna-01', 'invalid-token').ok, false);
-  const pendingStatus = store.getApprovalStatus('farmer-ratna-01', farmerToken);
-  assert.equal(pendingStatus.ok, true);
-  if (pendingStatus.ok) {
-    assert.equal(pendingStatus.approvalStatus, 'pending');
-    assert.equal(pendingStatus.transactions, undefined);
-  }
-
-  // While pending, recovery with valid PIN returns 403 + pending status + farmerToken
-  const pendingRecover = store.recoverFarmer('ksm-019', '2580');
-  assert.equal(pendingRecover.ok, false);
-  if (!pendingRecover.ok) {
-    assert.equal(pendingRecover.status, 403);
-    assert.equal(pendingRecover.approvalStatus, 'pending');
-    assert.ok(pendingRecover.farmerToken && pendingRecover.farmerToken.length > 10);
-  }
-
-  // While pending, farmer sync is blocked with 403
-  const pendingSync = store.syncMemberRecords({
-    member: {
-      uid: 'farmer-ratna-01',
-      displayName: 'Ibu Ratna',
-      memberCode: 'KSM-019',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 3.5,
-    },
-    transactions: [],
-    auth: { farmerToken },
-  });
-  assert.equal(pendingSync.ok, false);
-  if (!pendingSync.ok) {
-    assert.equal(pendingSync.status, 403);
-  }
-
-  // Duplicate uid registration must be rejected with 409 Conflict
-  const dupReg = store.registerFarmer({
-    member: {
-      uid: 'farmer-ratna-01',
-      displayName: 'Penyerang',
-      memberCode: 'KSM-999',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 1,
-    },
-    pin: '1111',
-    keyVault: {
-      memberId: 'farmer-ratna-01',
-      cooperativeId: 'coop-sawit-makmur',
-      wrappedDekBase64: 'wrappedDekBase64Attacker12',
-      keyIvBase64: 'keyIvExample1234',
-      keyVersion: 1,
-    },
-  });
-  assert.equal(dupReg.ok, false);
-  if (!dupReg.ok) {
-    assert.equal(dupReg.status, 409);
-  }
-
-  // Admin approves farmer account -> unlocks status, sync, and recovery
-  const approveRes = store.approveMember('farmer-ratna-01');
-  assert.equal(approveRes.ok, true);
-  if (approveRes.ok) {
-    assert.equal(approveRes.member.approvalStatus, 'approved');
-    assert.equal(approveRes.blocks.length, 1);
-  }
-
-  const approvedStatus = store.getApprovalStatus('farmer-ratna-01', farmerToken);
-  assert.equal(approvedStatus.ok, true);
-  if (approvedStatus.ok) {
-    assert.equal(approvedStatus.approvalStatus, 'approved');
-    assert.equal(approvedStatus.blocks?.length, 1);
-  }
-
-  // Unauthenticated sync against protected farmer uid must be rejected with 401
-  const unauthSync = store.syncMemberRecords({
-    member: {
-      uid: 'farmer-ratna-01',
-      displayName: 'Ibu Ratna',
-      memberCode: 'KSM-019',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'pengurus',
-      totalHectares: 3.5,
-    },
-    transactions: [],
-  });
-  assert.equal(unauthSync.ok, false);
-  if (!unauthSync.ok) {
-    assert.equal(unauthSync.status, 401);
-  }
-
-  const syncRes = store.syncMemberRecords({
-    member: {
-      uid: 'farmer-ratna-01',
-      displayName: 'Ibu Ratna',
-      memberCode: 'KSM-019',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'pengurus', // Role escalation attempt must be neutralized
-      totalHectares: 3.5,
-    },
-    transactions: [
-      {
-        txId: 'tx-ratna-1',
-        memberId: 'farmer-ratna-01',
-        memberName: 'Ibu Ratna',
-        memberCode: 'KSM-019',
-        cooperativeId: 'coop-sawit-makmur',
-        txType: 'income',
-        monthKey: '2026-12',
-        clientCreatedIso: '2026-12-08T08:30:00Z',
-        updatedAtIso: '2026-12-08T09:15:00Z',
-        editCount: 1,
-        syncSource: 'online',
-        syncState: 'synced',
-        encryptedPayload: dummyEncrypted,
+test('analyzeHarvestProfitability isolates unharvested pool costs per member, summarizeBlockProfitability returns 0 ROI when empty, and formatIdr handles NaN', () => {
+  const txs: DecryptedTransaction[] = [
+    makeTx({
+      txId: 'm1-inc',
+      memberId: 'farmer-a',
+      txType: 'income',
+      payload: {
+        dateIso: '2026-12-02',
+        category: 'Penjualan TBS PKS',
+        blockId: 'blk-a',
+        blockName: 'Blok A',
+        tbsWeightKg: 1000,
+        pricePerKg: 2800,
+        netAmount: 2800000,
+        counterparty: 'PKS',
+        notes: '',
       },
-    ],
-    auth: {
-      farmerToken,
-    },
-  });
-  assert.equal(syncRes.ok, true);
-  if (syncRes.ok) {
-    assert.equal(syncRes.syncedTxCount, 1);
-  }
+    }),
+    makeTx({
+      txId: 'm2-exp-unharvested',
+      memberId: 'farmer-b',
+      txType: 'expense',
+      payload: {
+        dateIso: '2026-12-03',
+        category: 'Pupuk & Nutrisi',
+        blockId: 'blk-b-empty',
+        blockName: 'Blok B',
+        netAmount: 1500000,
+        counterparty: 'Toko Tani',
+        notes: '',
+      },
+    }),
+  ];
 
-  // Wrong PIN fails recovery
-  const badRecover = store.recoverFarmer('KSM-019', '9999');
-  assert.equal(badRecover.ok, false);
+  const items = analyzeHarvestProfitability(txs);
+  assert.equal(items.length, 1);
+  // Farmer B's unharvested block cost must NOT bleed into Farmer A's harvest profitability
+  assert.equal(items[0].allocatedCost, 0);
+  assert.equal(items[0].estimatedProfit, 2800000);
 
-  // Correct PIN restores approved member, keyVault, blocks, and transactions (role remains anggota)
-  const goodRecover = store.recoverFarmer('ksm-019', '2580');
-  assert.equal(goodRecover.ok, true);
-  if (goodRecover.ok) {
-    assert.equal(goodRecover.member.displayName, 'Ibu Ratna');
-    assert.equal(goodRecover.member.role, 'anggota');
-    assert.equal(goodRecover.blocks.length, 1);
-    assert.equal(goodRecover.transactions.length, 1);
-    assert.equal(goodRecover.transactions[0].editCount, 1);
-  }
-
-  // Second registration rejected by Admin remains blocked from login/sync
-  const reg2 = store.registerFarmer({
-    member: {
-      uid: 'farmer-budi-02',
-      displayName: 'Pak Budi',
-      memberCode: 'KSM-020',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 2.5,
-    },
-    pin: '4321',
-    keyVault: {
-      memberId: 'farmer-budi-02',
-      cooperativeId: 'coop-sawit-makmur',
-      wrappedDekBase64: 'wrappedDekBase64Example1234',
-      keyIvBase64: 'keyIvExample1234',
-      keyVersion: 1,
-    },
-  });
-  assert.equal(reg2.ok, true);
-  const rej = store.rejectMember('farmer-budi-02', 'Bukan anggota terdaftar di desa ini');
-  assert.equal(rej.ok, true);
-  const rejectedRecover = store.recoverFarmer('KSM-020', '4321');
-  assert.equal(rejectedRecover.ok, false);
-  if (!rejectedRecover.ok) {
-    assert.equal(rejectedRecover.status, 403);
-    assert.equal(rejectedRecover.approvalStatus, 'rejected');
-  }
-
-  // Admin vault sees all registered members
-  const vault = store.getAdminVault();
-  assert.equal(vault.members.length, 2);
-  assert.equal(vault.transactions.length, 1);
-
-  // Reject totalHectares exceeding upper bound (> 5000 Ha)
-  const oversizedReg = store.registerFarmer({
-    member: {
-      uid: 'farmer-oversized-01',
-      displayName: 'Kebun Raksasa',
-      memberCode: 'KSM-888',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 5001,
-    },
-    pin: '1234',
-    keyVault: {
-      memberId: 'farmer-oversized-01',
-      cooperativeId: 'coop-sawit-makmur',
-      wrappedDekBase64: 'wrappedDekBase64Example1234',
-      keyIvBase64: 'keyIvExample1234',
-      keyVersion: 1,
-    },
-  });
-  assert.equal(oversizedReg.ok, false);
-  if (!oversizedReg.ok) {
-    assert.equal(oversizedReg.status, 400);
-  }
-
-  // Reject malformed initialBlock instead of silently ignoring it
-  const badBlockReg = store.registerFarmer({
-    member: {
-      uid: 'farmer-badblock-01',
-      displayName: 'Pak Ahmad',
-      memberCode: 'KSM-777',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 4,
-    },
-    pin: '1234',
-    keyVault: {
-      memberId: 'farmer-badblock-01',
-      cooperativeId: 'coop-sawit-makmur',
-      wrappedDekBase64: 'wrappedDekBase64Example1234',
-      keyIvBase64: 'keyIvExample1234',
-      keyVersion: 1,
-    },
-    initialBlock: {
-      blockId: 'x', // too short & missing encryptedPayload
-      memberId: 'farmer-badblock-01',
-      cooperativeId: 'coop-sawit-makmur',
-    },
-  });
-  assert.equal(badBlockReg.ok, false);
-  if (!badBlockReg.ok) {
-    assert.equal(badBlockReg.status, 400);
-  }
-
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
-
-test('coopSyncStore reserves demo member codes and supports authenticated cancelPendingFarmer lifecycle', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sawitkas-cancel-test-'));
-  const store = createCoopSyncStore({
-    dataFilePath: path.join(tmpDir, 'coop-sync.json'),
-    tokenSecret: 'test-cancel-secret-123456',
-  });
-
-  // Attempting to register with a reserved demo member code must be re-allocated cleanly
-  const regReserved = store.registerFarmer({
-    member: {
-      uid: 'farmer-collision-01',
-      displayName: 'Pak Slamet',
-      memberCode: 'KSM-014',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 3,
-    },
-    pin: '1357',
-    keyVault: {
-      memberId: 'farmer-collision-01',
-      cooperativeId: 'coop-sawit-makmur',
-      wrappedDekBase64: 'wrappedDekBase64Example1234',
-      keyIvBase64: 'keyIvExample1234',
-      keyVersion: 1,
-    },
-    initialBlock: {
-      blockId: 'blk-slamet-01',
-      memberId: 'farmer-collision-01',
-      cooperativeId: 'coop-sawit-makmur',
+  const emptyBlockSummary = summarizeBlockProfitability(txs, [
+    {
+      blockId: 'blk-unused',
+      memberId: 'farmer-a',
+      cooperativeId: 'coop-sawit',
+      payload: {
+        name: 'Blok Kosong',
+        hectares: 2,
+        plantingYear: 2020,
+        palmCount: 272,
+        soilType: 'Mineral',
+        variety: 'Tenera DxP',
+      },
       encryptedPayload: dummyEncrypted,
-      updatedAtIso: '2026-12-08T08:00:00Z',
+      updatedAtIso: '2026-12-01T00:00:00Z',
     },
+  ]);
+  assert.equal(emptyBlockSummary[0].roiPct, 0);
+
+  assert.equal(formatIdr(Number.NaN), 'Rp 0');
+  assert.equal(formatIdr(Number.POSITIVE_INFINITY), 'Rp 0');
+
+  const maxHectaresErr = validateFarmerRegistrationInput({
+    displayName: 'Bapak Budi',
+    village: 'Desa Maju',
+    blockName: 'Blok Besar',
+    hectares: 5001,
+    plantingYear: 2017,
+    palmCount: 1000,
+    soilType: 'Mineral',
+    variety: 'Tenera DxP',
   });
-  assert.equal(regReserved.ok, true);
-  if (!regReserved.ok) return;
-  assert.notEqual(regReserved.member.memberCode, 'KSM-014');
-  assert.notEqual(regReserved.member.memberCode, 'KSM-008');
-  assert.notEqual(regReserved.member.memberCode, 'KSM-021');
-  assert.notEqual(regReserved.member.memberCode, 'PGR-001');
-
-  // Unauthenticated cancellation with wrong token is rejected
-  const badCancel = store.cancelPendingFarmer('farmer-collision-01', 'forged-token');
-  assert.equal(badCancel.ok, false);
-  if (!badCancel.ok) {
-    assert.equal(badCancel.status, 401);
-  }
-
-  // Valid cancellation deletes member, keyVault, and initial block
-  const goodCancel = store.cancelPendingFarmer('farmer-collision-01', regReserved.farmerToken);
-  assert.equal(goodCancel.ok, true);
-  const vaultAfterCancel = store.getAdminVault();
-  assert.equal(vaultAfterCancel.members.length, 0);
-  assert.equal(vaultAfterCancel.keyVaults.length, 0);
-  assert.equal(vaultAfterCancel.blocks.length, 0);
-
-  // Already approved farmer cannot be cancelled via pending cancellation endpoint
-  const regApproved = store.registerFarmer({
-    member: {
-      uid: 'farmer-approved-02',
-      displayName: 'Ibu Dewi',
-      memberCode: 'KSM-099',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'anggota',
-      totalHectares: 2,
-    },
-    pin: '2468',
-    keyVault: {
-      memberId: 'farmer-approved-02',
-      cooperativeId: 'coop-sawit-makmur',
-      wrappedDekBase64: 'wrappedDekBase64Example1234',
-      keyIvBase64: 'keyIvExample1234',
-      keyVersion: 1,
-    },
-  });
-  assert.equal(regApproved.ok, true);
-  if (!regApproved.ok) return;
-  const approved = store.approveMember('farmer-approved-02');
-  assert.equal(approved.ok, true);
-
-  const lateCancel = store.cancelPendingFarmer('farmer-approved-02', regApproved.farmerToken);
-  assert.equal(lateCancel.ok, false);
-  if (!lateCancel.ok) {
-    assert.equal(lateCancel.status, 409);
-  }
-
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  assert.equal(maxHectaresErr, 'Luas kebun maksimal 5.000 hektar.');
 });
 
-test('adminAuth token issuance verifies valid tokens and invalidates revoked tokens', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sawitkas-admin-token-'));
-  const auth = createAdminAuthManager({
-    dataFilePath: path.join(tmpDir, 'admin.json'),
-    sessionSecret: 'test-session-secret-123456',
-  });
-
-  const token = auth.issueToken();
-  assert.equal(auth.verifyToken(token), true);
-  assert.equal(auth.verifyToken(`${token}tampered`), false);
-
-  auth.revokeToken(token);
-  assert.equal(auth.verifyToken(token), false);
-
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});

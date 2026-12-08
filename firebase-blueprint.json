@@ -35,6 +35,24 @@
         "totalHectares": {
           "type": "number"
         },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "requestedAtIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "approvedAtIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "rejectionReason": {
+          "type": "string",
+          "maxLength": 200
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

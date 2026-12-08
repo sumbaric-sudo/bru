@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
   BarChart3,
   FileText,
@@ -14,15 +14,15 @@ import {
   Users,
   WifiOff,
 } from 'lucide-react';
-import { auth, testConnection } from './lib/firebase';
+import { auth, googleProvider, testConnection } from './lib/firebase';
 import type {
+  CloudAuthUser,
   CoopMemberSummary,
   DecryptedTransaction,
   FarmerRegistrationInput,
   HarvestBlock,
   HarvestBlockPayload,
   OfflineSyncStats,
-  PendingApprovalSession,
   PlantationTransactionPayload,
   SecurityLockConfig,
   TransactionType,
@@ -40,35 +40,31 @@ import {
   summarizeBlockProfitability,
 } from './utils/calculations';
 import {
-  loadSavedMembers,
   loadSecurityLockConfig,
   saveSecurityLockConfig,
 } from './utils/offlineDb';
-import { connectCoopRealtime, type ApprovedVaultBundle } from './utils/realtimeApproval';
 import { DEFAULT_COOP_NAME, DEMO_MEMBERS } from './utils/seedData';
 import {
-  applyApprovedBundleToLocalVault,
   approveCoopMember,
-  cancelPendingFarmerAccount,
-  checkMemberApprovalStatus,
-  clearFarmerToken,
+  cancelPendingCloudRegistration,
+  countPendingBlocks,
   countPendingDeletes,
   createEncryptedBlock,
   createEncryptedTransaction,
   ensureCloudUserProfile,
-  loadFarmerToken,
+  loadLocalDemoProfiles,
   loadVaultData,
-  registerLocalFarmerAccount,
+  registerCloudFarmerAccount,
   rejectCoopMember,
   removeEncryptedTransaction,
-  removeLocalMember,
-  saveFarmerToken,
+  saveLocalFarmerProfile,
+  subscribeAdminPendingMembers,
+  subscribeCloudUserApproval,
   syncPendingTransactions,
   updateEncryptedTransaction,
 } from './utils/vaultService';
 
-const ACTIVE_LOCAL_FARMER_KEY = 'sawitkas_active_farmer_uid';
-const PENDING_APPROVAL_KEY = 'sawitkas_pending_approval';
+const ACTIVE_LOCAL_DEMO_KEY = 'sawitkas_active_demo_uid';
 
 function formatEditTimestamp(iso: string): string {
   const d = new Date(iso);
@@ -97,37 +93,12 @@ type NavTab = 'ringkasan' | 'laporan' | 'profitabilitas' | 'pengurus' | 'keamana
 function SawitKasWorkspace() {
   const [authReady, setAuthReady] = useState(false);
   const [isCloudUser, setIsCloudUser] = useState(false);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [cloudAuthUser, setCloudAuthUser] = useState<CloudAuthUser | null>(null);
+  const [cloudOnboardingNeeded, setCloudOnboardingNeeded] = useState(false);
+  const [pendingCloudMember, setPendingCloudMember] = useState<CoopMemberSummary | null>(null);
   const [activeUser, setActiveUser] = useState<CoopMemberSummary | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isLoadingAuth, setIsLoadingAuth] = useState(false);
-  const [pendingApproval, setPendingApproval] = useState<PendingApprovalSession | null>(() => {
-    try {
-      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(PENDING_APPROVAL_KEY) : null;
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as PendingApprovalSession;
-      return parsed && typeof parsed.uid === 'string' && typeof parsed.memberCode === 'string'
-        ? parsed
-        : null;
-    } catch {
-      return null;
-    }
-  });
-  const [pendingRejectionNotice, setPendingRejectionNotice] = useState<string | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
-
-  const persistPendingApproval = useCallback((session: PendingApprovalSession | null) => {
-    setPendingApproval(session);
-    try {
-      if (session) {
-        localStorage.setItem(PENDING_APPROVAL_KEY, JSON.stringify(session));
-      } else {
-        localStorage.removeItem(PENDING_APPROVAL_KEY);
-      }
-    } catch {
-      // Ignore storage failures
-    }
-  }, []);
 
   // Connectivity & Offline auto-sync state
   const [browserOnline, setBrowserOnline] = useState(
@@ -235,57 +206,24 @@ function SawitKasWorkspace() {
     };
   }, [activeUser, securityConfig.pinEnabled, securityConfig.autoLockMinutes, isLocked]);
 
-  // Auth state, persistent Admin cookie session, local farmer restore & ?autostart=1 support
+  // Firebase Auth state, Firestore profile lookup, local demo restore & ?autostart=1 support
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const isAutostart = params.get('autostart') === '1';
-
     let mounted = true;
 
-    const restoreNonCloudSession = async () => {
+    const restoreLocalDemoSession = async () => {
       try {
-        const res = await fetch('/api/admin/session', { credentials: 'include' });
-        if (res.ok) {
-          const data = (await res.json()) as { valid?: boolean; role?: string };
-          if (data.valid && mounted) {
-            const adminProfile = DEMO_MEMBERS.find((m) => m.role === 'pengurus') ?? {
-              uid: 'mgr-admin-owner',
-              displayName: 'Admin / Owner Koperasi',
-              memberCode: 'ADM-001',
-              cooperativeId: 'coop-sawit-makmur',
-              role: 'pengurus' as const,
-              totalHectares: 18,
-            };
-            setActiveUser({
-              ...adminProfile,
-              displayName: 'Admin / Owner Koperasi',
-            });
-            setIsCloudUser(false);
-            return;
-          }
-        }
-      } catch {
-        // Server unreachable or offline
-      }
-
-      if (!mounted) return;
-      try {
-        const savedUid = localStorage.getItem(ACTIVE_LOCAL_FARMER_KEY);
+        const savedUid = localStorage.getItem(ACTIVE_LOCAL_DEMO_KEY);
         if (savedUid) {
-          const savedMembers = await loadSavedMembers();
-          const hit = (savedMembers.length > 0 ? savedMembers : DEMO_MEMBERS).find(
-            (m) =>
-              m.uid === savedUid &&
-              m.role === 'anggota' &&
-              m.approvalStatus !== 'pending' &&
-              m.approvalStatus !== 'rejected'
-          );
+          const profiles = await loadLocalDemoProfiles();
+          const hit = profiles.find((m) => m.uid === savedUid);
           if (hit && mounted) {
             setActiveUser(hit);
             setIsCloudUser(false);
             return;
           }
-          localStorage.removeItem(ACTIVE_LOCAL_FARMER_KEY);
+          localStorage.removeItem(ACTIVE_LOCAL_DEMO_KEY);
         }
       } catch {
         // Ignore storage errors
@@ -300,19 +238,43 @@ function SawitKasWorkspace() {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         setIsLoadingAuth(true);
+        setAuthError(null);
+        const userInfo: CloudAuthUser = {
+          uid: fbUser.uid,
+          displayName: fbUser.displayName || 'Anggota Sawit',
+          email: fbUser.email,
+        };
+        if (mounted) {
+          setCloudAuthUser(userInfo);
+          setIsCloudUser(true);
+        }
         try {
           const profile = await ensureCloudUserProfile(
             fbUser.uid,
-            fbUser.displayName || 'Anggota Sawit',
+            userInfo.displayName,
             fbUser.email
           );
-          if (mounted) {
+          if (!mounted) return;
+          if (!profile) {
+            setActiveUser(null);
+            setPendingCloudMember(null);
+            setCloudOnboardingNeeded(true);
+          } else if (profile.approvalStatus === 'pending' || profile.approvalStatus === 'rejected') {
+            setActiveUser(null);
+            setCloudOnboardingNeeded(false);
+            setPendingCloudMember(profile);
+          } else {
+            setCloudOnboardingNeeded(false);
+            setPendingCloudMember(null);
             setActiveUser(profile);
-            setIsCloudUser(true);
           }
         } catch (err) {
           if (mounted) {
-            setAuthError(err instanceof Error ? err.message : 'Gagal memuat profil cloud.');
+            const rawMsg = err instanceof Error ? err.message : '';
+            const cleanErr = rawMsg.trim().startsWith('{')
+              ? 'Gagal memuat profil cloud karena izin akses atau koneksi Firebase.'
+              : rawMsg || 'Gagal memuat profil cloud.';
+            setAuthError(cleanErr);
           }
         } finally {
           if (mounted) {
@@ -321,7 +283,13 @@ function SawitKasWorkspace() {
           }
         }
       } else {
-        await restoreNonCloudSession();
+        if (mounted) {
+          setCloudAuthUser(null);
+          setCloudOnboardingNeeded(false);
+          setPendingCloudMember(null);
+          setIsCloudUser(false);
+        }
+        await restoreLocalDemoSession();
         if (mounted) {
           setAuthReady(true);
         }
@@ -341,27 +309,30 @@ function SawitKasWorkspace() {
     const reqId = ++vaultReqSeqRef.current;
     setIsLoadingData(true);
     try {
-      const [result, pendingDeleteCount] = await Promise.all([
-        loadVaultData(activeUser, isCloudUser, isOnline, adminToken),
+      const [result, pendingDeleteCount, pendingBlockCount] = await Promise.all([
+        loadVaultData(activeUser, isCloudUser, isOnline),
         countPendingDeletes(),
+        countPendingBlocks(),
       ]);
       if (vaultReqSeqRef.current !== reqId) return;
       setTransactions(result.transactions);
       setBlocks(result.blocks);
       setMembers(result.members);
       const pending =
-        result.transactions.filter((t) => t.syncState !== 'synced').length + pendingDeleteCount;
+        result.transactions.filter((t) => t.syncState !== 'synced').length +
+        pendingDeleteCount +
+        pendingBlockCount;
       setSyncStats((prev) => ({ ...prev, pendingCount: pending }));
     } catch {
       if (vaultReqSeqRef.current === reqId) {
-        setBannerNotice('Sebagian data belum dapat dimuat dari server. Menampilkan data lokal HP.');
+        setBannerNotice('Sebagian data belum dapat dimuat dari Firebase. Menampilkan data lokal HP.');
       }
     } finally {
       if (vaultReqSeqRef.current === reqId) {
         setIsLoadingData(false);
       }
     }
-  }, [activeUser, isCloudUser, isOnline, adminToken]);
+  }, [activeUser, isCloudUser, isOnline]);
 
   useEffect(() => {
     if (activeUser) {
@@ -371,157 +342,64 @@ function SawitKasWorkspace() {
     }
   }, [activeUser, refreshVault]);
 
-  const completingApprovalUidRef = useRef<string | null>(null);
-
-  const completePendingApprovalLogin = useCallback(
-    async (bundle: ApprovedVaultBundle) => {
-      if (completingApprovalUidRef.current === bundle.member.uid) {
-        return;
-      }
-      completingApprovalUidRef.current = bundle.member.uid;
-      try {
-        const approvedMember = await applyApprovedBundleToLocalVault(bundle);
-        persistPendingApproval(null);
-        setPendingRejectionNotice(null);
-        try {
-          localStorage.setItem(ACTIVE_LOCAL_FARMER_KEY, approvedMember.uid);
-        } catch {
-          // Ignore storage failures
-        }
-        setAdminToken(null);
-        setIsCloudUser(false);
-        setSelectedMemberFilter('all');
-        setActiveTab('ringkasan');
-        setActiveUser(approvedMember);
-        setBannerNotice(
-          `Akun Anda telah disetujui Admin! Selamat datang, ${approvedMember.displayName} (${approvedMember.memberCode}). Buku kas siap digunakan.`
-        );
-      } finally {
-        completingApprovalUidRef.current = null;
-      }
-    },
-    [persistPendingApproval]
-  );
-
-  // Sync approval status & real-time WebSocket stream while farmer is waiting or Admin is signed in
+  // Real-time Firestore listener for waiting farmers & Admin pending member queue
   useEffect(() => {
-    if (!isOnline) {
-      setWsConnected(false);
-      return;
-    }
+    if (!isOnline) return undefined;
 
-    // Case 1: Waiting farmer on initial login screen
-    if (!activeUser && pendingApproval) {
-      let active = true;
-      let cleanupWs: (() => void) | null = null;
-
-      const syncAndListen = async () => {
-        const statusRes = await checkMemberApprovalStatus(pendingApproval.uid);
-        if (!active) return;
-
-        if (statusRes?.approvalStatus === 'approved') {
-          await completePendingApprovalLogin(statusRes);
+    if (!activeUser && cloudAuthUser && pendingCloudMember && !cloudOnboardingNeeded) {
+      const unsubFarmer = subscribeCloudUserApproval(cloudAuthUser.uid, (updated) => {
+        if (!updated) {
+          setPendingCloudMember(null);
+          setCloudOnboardingNeeded(true);
           return;
         }
-        if (statusRes?.approvalStatus === 'rejected') {
-          persistPendingApproval(null);
-          await removeLocalMember(pendingApproval.uid).catch(() => {});
-          await clearFarmerToken(pendingApproval.uid);
-          if (active) {
-            setPendingRejectionNotice(
-              statusRes.member.rejectionReason ||
-                'Pendaftaran akun Anda ditolak oleh Admin / Owner Koperasi.'
-            );
-          }
+        if (updated.approvalStatus === 'approved') {
+          setPendingCloudMember(null);
+          setCloudOnboardingNeeded(false);
+          setSelectedMemberFilter('all');
+          setActiveTab('ringkasan');
+          setActiveUser(updated);
+          setBannerNotice(
+            `Akun Anda telah disetujui Admin! Selamat datang, ${updated.displayName} (${updated.memberCode}).`
+          );
           return;
         }
-        if (statusRes?.approvalStatus === 'expired') {
-          persistPendingApproval(null);
-          await removeLocalMember(pendingApproval.uid).catch(() => {});
-          await clearFarmerToken(pendingApproval.uid).catch(() => {});
-          return;
-        }
-
-        const farmerToken = await loadFarmerToken(pendingApproval.uid);
-        if (!active || !farmerToken) {
-          if (active && !farmerToken) persistPendingApproval(null);
-          return;
-        }
-
-        cleanupWs = connectCoopRealtime({
-          role: 'farmer',
-          uid: pendingApproval.uid,
-          token: farmerToken,
-          onConnectionChange: (connected) => {
-            if (active) setWsConnected(connected);
-          },
-          onEvent: (evt) => {
-            if (!active) return;
-            if (evt.type === 'member:approved') {
-              completePendingApprovalLogin(evt);
-            } else if (evt.type === 'member:rejected') {
-              persistPendingApproval(null);
-              removeLocalMember(pendingApproval.uid).catch(() => {});
-              clearFarmerToken(pendingApproval.uid).catch(() => {});
-              setPendingRejectionNotice(
-                evt.reason || 'Pendaftaran akun Anda ditolak oleh Admin / Owner Koperasi.'
-              );
-            } else if (evt.type === 'auth:error') {
-              checkMemberApprovalStatus(pendingApproval.uid).then((res) => {
-                if (!active || !res) return;
-                if (res.approvalStatus === 'approved') {
-                  completePendingApprovalLogin(res);
-                } else if (res.approvalStatus === 'expired') {
-                  persistPendingApproval(null);
-                }
-              });
-            }
-          },
-        });
-      };
-
-      syncAndListen();
-
-      return () => {
-        active = false;
-        cleanupWs?.();
-        setWsConnected(false);
-      };
-    }
-
-    // Case 2: Authenticated Admin / Owner receiving real-time registration & sync updates
-    if (activeUser?.role === 'pengurus' && !isCloudUser) {
-      const cleanupAdminWs = connectCoopRealtime({
-        role: 'admin',
-        token: adminToken,
-        onConnectionChange: setWsConnected,
-        onEvent: (evt) => {
-          if (evt.type === 'member:pending') {
-            refreshVault();
-            setBannerNotice(
-              `Permintaan akun baru dari ${evt.member.displayName} (${evt.member.memberCode}) menunggu persetujuan di tab Pengurus.`
-            );
-          } else if (evt.type === 'vault:updated') {
-            refreshVault();
-          }
-        },
+        setPendingCloudMember(updated);
       });
-      return () => {
-        cleanupAdminWs();
-        setWsConnected(false);
-      };
+      return () => unsubFarmer();
     }
 
-    setWsConnected(false);
+    if (activeUser?.role === 'pengurus' && isCloudUser) {
+      let lastPendingCount: number | null = null;
+      const unsubAdmin = subscribeAdminPendingMembers((pendingCount) => {
+        if (lastPendingCount === null) {
+          lastPendingCount = pendingCount;
+          if (pendingCount > 0) {
+            refreshVault();
+          }
+          return;
+        }
+        if (pendingCount !== lastPendingCount) {
+          if (pendingCount > lastPendingCount) {
+            setBannerNotice(
+              `Ada ${pendingCount} permintaan pendaftaran akun petani menunggu persetujuan di tab Pengurus.`
+            );
+          }
+          lastPendingCount = pendingCount;
+          refreshVault();
+        }
+      });
+      return () => unsubAdmin();
+    }
+
     return undefined;
   }, [
     isOnline,
     activeUser,
-    pendingApproval,
+    cloudAuthUser,
+    pendingCloudMember,
+    cloudOnboardingNeeded,
     isCloudUser,
-    adminToken,
-    completePendingApprovalLogin,
-    persistPendingApproval,
     refreshVault,
   ]);
 
@@ -540,8 +418,7 @@ function SawitKasWorkspace() {
     try {
       const { syncedCount, failedCount } = await syncPendingTransactions(
         isCloudUser,
-        activeUser,
-        adminToken
+        activeUser
       );
       await refreshVault();
       setSyncStats((prev) => ({
@@ -550,12 +427,12 @@ function SawitKasWorkspace() {
         lastSyncedIso: new Date().toISOString(),
         lastError:
           failedCount > 0
-            ? `${failedCount} catatan belum berhasil disinkronkan ke server koperasi.`
+            ? `${failedCount} catatan belum berhasil disinkronkan ke cloud koperasi.`
             : null,
       }));
       if (syncedCount > 0 && failedCount === 0) {
         setBannerNotice(
-          `${syncedCount} perubahan offline berhasil disinkronkan secara terenkripsi ke koperasi.`
+          `${syncedCount} perubahan offline berhasil disinkronkan secara terenkripsi ke cloud koperasi.`
         );
       }
     } catch (err) {
@@ -571,7 +448,7 @@ function SawitKasWorkspace() {
     } finally {
       inFlightSyncRef.current = false;
     }
-  }, [isOnline, activeUser, isCloudUser, adminToken, refreshVault]);
+  }, [isOnline, activeUser, isCloudUser, refreshVault]);
 
   useEffect(() => {
     if (!isOnline || syncStats.pendingCount === 0) {
@@ -584,62 +461,67 @@ function SawitKasWorkspace() {
     }
   }, [isOnline, syncStats.pendingCount, syncStats.isSyncing, handleSyncNow]);
 
-  const handleFarmerRegister = async (input: FarmerRegistrationInput) => {
+  const handleGoogleSignIn = async () => {
     setAuthError(null);
-    setPendingRejectionNotice(null);
-    const { member } = await registerLocalFarmerAccount(input, isOnline);
     try {
-      localStorage.removeItem(ACTIVE_LOCAL_FARMER_KEY);
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error('Jendela masuk Google ditutup sebelum selesai.');
+      }
+      if (code === 'auth/popup-blocked') {
+        throw new Error('Browser memblokir jendela masuk Google. Izinkan pop-up untuk melanjutkan.');
+      }
+      if (code === 'auth/unauthorized-domain') {
+        throw new Error(
+          'Domain situs ini belum terdaftar di Firebase Authentication (Authorized Domains).'
+        );
+      }
+      throw new Error(
+        err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.'
+      );
+    }
+  };
+
+  const handleCloudFarmerRegister = async (input: FarmerRegistrationInput) => {
+    if (!cloudAuthUser) {
+      throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+    }
+    setAuthError(null);
+    const registered = await registerCloudFarmerAccount({
+      uid: cloudAuthUser.uid,
+      email: cloudAuthUser.email,
+      input,
+    });
+    setCloudOnboardingNeeded(false);
+    if (registered.approvalStatus === 'approved') {
+      setPendingCloudMember(null);
+      setActiveUser(registered);
+    } else {
+      setActiveUser(null);
+      setPendingCloudMember(registered);
+    }
+  };
+
+  const handleCancelPendingCloud = async () => {
+    if (!cloudAuthUser) return;
+    await cancelPendingCloudRegistration(cloudAuthUser.uid);
+    setPendingCloudMember(null);
+    setCloudOnboardingNeeded(true);
+  };
+
+  const handleResubmitRejectedCloud = () => {
+    setCloudOnboardingNeeded(true);
+  };
+
+  const handleSelectDemoMember = async (member: CoopMemberSummary) => {
+    setAuthError(null);
+    try {
+      localStorage.setItem(ACTIVE_LOCAL_DEMO_KEY, member.uid);
     } catch {
       // Ignore storage failures
     }
-    setAdminToken(null);
-    setIsCloudUser(false);
-    setActiveUser(null);
-    persistPendingApproval({
-      uid: member.uid,
-      displayName: member.displayName,
-      memberCode: member.memberCode,
-      cooperativeId: member.cooperativeId,
-      requestedAtIso: member.requestedAtIso || new Date().toISOString(),
-    });
-  };
-
-  const handlePendingRecoverySession = async (member: CoopMemberSummary, token: string) => {
-    setAuthError(null);
-    setPendingRejectionNotice(null);
-    await saveFarmerToken(member.uid, token);
-    persistPendingApproval({
-      uid: member.uid,
-      displayName: member.displayName,
-      memberCode: member.memberCode,
-      cooperativeId: member.cooperativeId,
-      requestedAtIso: member.requestedAtIso || new Date().toISOString(),
-    });
-  };
-
-  const handleCancelPendingWait = () => {
-    const uid = pendingApproval?.uid;
-    persistPendingApproval(null);
-    if (uid) {
-      cancelPendingFarmerAccount(uid).catch(() => {
-        clearFarmerToken(uid).catch(() => {});
-      });
-    }
-  };
-
-  const handleSelectSavedFarmer = async (member: CoopMemberSummary) => {
-    if (member.approvalStatus === 'pending' || member.approvalStatus === 'rejected') {
-      return;
-    }
-    setAuthError(null);
-    setPendingRejectionNotice(null);
-    try {
-      localStorage.setItem(ACTIVE_LOCAL_FARMER_KEY, member.uid);
-    } catch {
-      // Ignore storage failures
-    }
-    setAdminToken(null);
     setIsCloudUser(false);
     setActiveUser(member);
     setSelectedMemberFilter('all');
@@ -648,53 +530,23 @@ function SawitKasWorkspace() {
     }
   };
 
-  const handleAdminLogin = async (token: string) => {
-    setAuthError(null);
-    try {
-      localStorage.removeItem(ACTIVE_LOCAL_FARMER_KEY);
-    } catch {
-      // Ignore storage failures
-    }
-    setAdminToken(token);
-    setIsCloudUser(false);
-    const adminProfile = DEMO_MEMBERS.find((m) => m.role === 'pengurus') ?? {
-      uid: 'mgr-admin-owner',
-      displayName: 'Admin / Owner Koperasi',
-      memberCode: 'ADM-001',
-      cooperativeId: 'coop-sawit-makmur',
-      role: 'pengurus' as const,
-      totalHectares: 18,
-    };
-    setActiveUser({
-      ...adminProfile,
-      displayName: 'Admin / Owner Koperasi',
-    });
-    setSelectedMemberFilter('all');
+  const handleCreateLocalDemoFarmer = async (input: FarmerRegistrationInput) => {
+    const member = await saveLocalFarmerProfile(input);
+    await handleSelectDemoMember(member);
   };
 
   const handleLogout = async () => {
     try {
-      localStorage.removeItem(ACTIVE_LOCAL_FARMER_KEY);
+      localStorage.removeItem(ACTIVE_LOCAL_DEMO_KEY);
     } catch {
       // Ignore storage failures
     }
-    if (activeUser?.role === 'pengurus' || adminToken) {
-      const headers: Record<string, string> = {
-        'X-Requested-With': 'SawitKas',
-      };
-      if (adminToken) {
-        headers.Authorization = `Bearer ${adminToken}`;
-      }
-      await fetch('/api/admin/logout', {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-      }).catch(() => {});
-      setAdminToken(null);
+    if (cloudAuthUser || isCloudUser) {
+      await signOut(auth).catch(() => {});
     }
-    if (isCloudUser) {
-      await signOut(auth);
-    }
+    setCloudAuthUser(null);
+    setCloudOnboardingNeeded(false);
+    setPendingCloudMember(null);
     setActiveUser(null);
     setIsCloudUser(false);
     setIsLocked(false);
@@ -723,7 +575,6 @@ function SawitKasWorkspace() {
         payload,
         isOnline,
         isCloudUser,
-        adminToken,
       });
       setSelectedMonthKey(updated.monthKey);
       setEditingTransaction(null);
@@ -737,7 +588,6 @@ function SawitKasWorkspace() {
       payload,
       isOnline,
       isCloudUser,
-      adminToken,
     });
     if (activeUser.role === 'pengurus' && selectedMemberFilter !== 'all') {
       setSelectedMemberFilter('all');
@@ -750,14 +600,23 @@ function SawitKasWorkspace() {
     try {
       const targetTx = transactions.find((t) => t.txId === txId);
       const owner = members.find((m) => m.uid === targetTx?.memberId) ?? activeUser;
-      await removeEncryptedTransaction(txId, isOnline, isCloudUser, owner, adminToken);
+      const { synced } = await removeEncryptedTransaction(
+        txId,
+        isOnline,
+        isCloudUser,
+        owner
+      );
       setConfirmDeleteTxId(null);
       await refreshVault();
-      setBannerNotice('Catatan berhasil dihapus.');
+      setBannerNotice(
+        synced
+          ? 'Catatan berhasil dihapus.'
+          : 'Catatan dihapus dari HP dan akan disinkronkan saat sinyal internet tersedia.'
+      );
     } catch {
       setConfirmDeleteTxId(null);
       await refreshVault();
-      setBannerNotice('Catatan dihapus dari HP dan akan disinkronkan ulang ke server.');
+      setBannerNotice('Catatan dihapus dari HP dan akan disinkronkan ulang ke cloud.');
     }
   };
 
@@ -768,7 +627,6 @@ function SawitKasWorkspace() {
       payload,
       isOnline,
       isCloudUser,
-      adminToken,
     });
     await refreshVault();
     setBannerNotice(`Blok kebun "${payload.name}" berhasil ditambahkan dan dienkripsi.`);
@@ -780,7 +638,10 @@ function SawitKasWorkspace() {
   };
 
   const handleApproveMember = async (uid: string) => {
-    const approved = await approveCoopMember(uid, adminToken);
+    if (!isCloudUser) {
+      throw new Error('Persetujuan akun hanya tersedia pada sesi Admin Cloud (Google).');
+    }
+    const approved = await approveCoopMember(uid);
     await refreshVault();
     setBannerNotice(
       `Akun ${approved.displayName} (${approved.memberCode}) disetujui dan langsung tersinkron ke perangkat petani.`
@@ -788,7 +649,10 @@ function SawitKasWorkspace() {
   };
 
   const handleRejectMember = async (uid: string, reason?: string) => {
-    const rejected = await rejectCoopMember(uid, adminToken, reason);
+    if (!isCloudUser) {
+      throw new Error('Penolakan akun hanya tersedia pada sesi Admin Cloud (Google).');
+    }
+    const rejected = await rejectCoopMember(uid, reason);
     await refreshVault();
     setBannerNotice(`Pendaftaran ${rejected.displayName} (${rejected.memberCode}) ditolak.`);
   };
@@ -924,6 +788,10 @@ function SawitKasWorkspace() {
     setLedgerPage(1);
   }, [txTypeFilter, ledgerYearFilter, searchQuery, selectedMemberFilter, activeUser?.uid]);
 
+  useEffect(() => {
+    setConfirmDeleteTxId(null);
+  }, [activeTab, ledgerPage, selectedMemberFilter]);
+
   const paginatedLedger = useMemo(
     () => paginateItems(filteredListTransactions, ledgerPage, 10),
     [filteredListTransactions, ledgerPage]
@@ -942,15 +810,16 @@ function SawitKasWorkspace() {
       <AuthPortal
         isOnline={isOnline}
         authError={authError}
-        pendingApproval={pendingApproval}
-        pendingRejectionNotice={pendingRejectionNotice}
-        wsConnected={wsConnected}
-        onFarmerRegister={handleFarmerRegister}
-        onSelectSavedFarmer={handleSelectSavedFarmer}
-        onPendingRecoverySession={handlePendingRecoverySession}
-        onCancelPendingWait={handleCancelPendingWait}
-        onClearRejectionNotice={() => setPendingRejectionNotice(null)}
-        onAdminLogin={handleAdminLogin}
+        cloudAuthUser={cloudAuthUser}
+        cloudOnboardingNeeded={cloudOnboardingNeeded}
+        pendingCloudMember={pendingCloudMember}
+        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignOut={handleLogout}
+        onCloudFarmerRegister={handleCloudFarmerRegister}
+        onCancelPendingCloud={handleCancelPendingCloud}
+        onResubmitRejectedCloud={handleResubmitRejectedCloud}
+        onSelectDemoMember={handleSelectDemoMember}
+        onCreateLocalDemoFarmer={handleCreateLocalDemoFarmer}
       />
     );
   }
@@ -1054,7 +923,9 @@ function SawitKasWorkspace() {
                 : 'Petani / Anggota (Catatan Pribadi)'}
             </span>
             <span aria-hidden="true" className="hidden lg:inline">·</span>
-            <span className="hidden lg:inline">{DEFAULT_COOP_NAME}</span>
+            <span className="hidden lg:inline">
+              {isCloudUser ? `${DEFAULT_COOP_NAME} (Cloud)` : 'Mode Offline Lokal'}
+            </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">

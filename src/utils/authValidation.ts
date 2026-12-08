@@ -21,8 +21,11 @@ export function validateFarmerRegistrationInput(input: FarmerRegistrationInput):
   if (!input.blockName || input.blockName.trim().length < 2) {
     return 'Isi nama blok kebun (misalnya Blok A1).';
   }
-  if (!Number.isFinite(input.hectares) || input.hectares <= 0 || input.hectares > 5000) {
+  if (!Number.isFinite(input.hectares) || input.hectares <= 0) {
     return 'Luas kebun harus lebih dari 0 hektar.';
+  }
+  if (input.hectares > 5000) {
+    return 'Luas kebun maksimal 5.000 hektar.';
   }
   if (!Number.isInteger(input.plantingYear) || input.plantingYear < 1970 || input.plantingYear > 2035) {
     return 'Tahun tanam sawit tidak valid (contoh: 2017).';

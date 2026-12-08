@@ -103,8 +103,11 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `laporan-sawitkas-${selectedMonthKey}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // Visual chart scale

@@ -2,10 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
   Clock,
-  Eye,
-  EyeOff,
-  KeyRound,
+  LogOut,
   Shield,
   Sprout,
   UserCheck,
@@ -13,134 +13,108 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type {
+  CloudAuthUser,
   CoopMemberSummary,
   FarmerRegistrationInput,
-  PendingApprovalSession,
 } from '../types/plantation';
 import {
-  validateAdminPasswordInput,
   validateFarmerIdentityStep,
-  validateFarmerRecoveryInput,
   validateFarmerRegistrationInput,
 } from '../utils/authValidation';
 import { PALM_VARIETY_GROUPS } from '../utils/palmVarieties';
 import { DEFAULT_COOP_NAME } from '../utils/seedData';
-import { loadStoredFarmers, recoverFarmerAccountFromCoop } from '../utils/vaultService';
+import { loadLocalDemoProfiles } from '../utils/vaultService';
 import { PWAInstallButton } from './PWAInstallButton';
-
-interface AdminServerStatus {
-  configuredViaEnv: boolean;
-  claimed: boolean;
-  isReady: boolean;
-}
 
 interface AuthPortalProps {
   isOnline: boolean;
   authError: string | null;
-  pendingApproval: PendingApprovalSession | null;
-  pendingRejectionNotice: string | null;
-  wsConnected: boolean;
-  onFarmerRegister: (input: FarmerRegistrationInput) => Promise<void>;
-  onSelectSavedFarmer: (member: CoopMemberSummary) => Promise<void>;
-  onPendingRecoverySession: (member: CoopMemberSummary, token: string) => Promise<void>;
-  onCancelPendingWait: () => void;
-  onClearRejectionNotice: () => void;
-  onAdminLogin: (token: string) => Promise<void>;
+  cloudAuthUser: CloudAuthUser | null;
+  cloudOnboardingNeeded: boolean;
+  pendingCloudMember: CoopMemberSummary | null;
+  onGoogleSignIn: () => Promise<void>;
+  onGoogleSignOut: () => Promise<void>;
+  onCloudFarmerRegister: (input: FarmerRegistrationInput) => Promise<void>;
+  onCancelPendingCloud: () => Promise<void>;
+  onResubmitRejectedCloud: () => void;
+  onSelectDemoMember: (member: CoopMemberSummary) => Promise<void>;
+  onCreateLocalDemoFarmer: (input: FarmerRegistrationInput) => Promise<void>;
 }
-
-type LoginOption = 'farmer' | 'admin';
 
 export const AuthPortal: React.FC<AuthPortalProps> = ({
   isOnline,
   authError,
-  pendingApproval,
-  pendingRejectionNotice,
-  wsConnected,
-  onFarmerRegister,
-  onSelectSavedFarmer,
-  onPendingRecoverySession,
-  onCancelPendingWait,
-  onClearRejectionNotice,
-  onAdminLogin,
+  cloudAuthUser,
+  cloudOnboardingNeeded,
+  pendingCloudMember,
+  onGoogleSignIn,
+  onGoogleSignOut,
+  onCloudFarmerRegister,
+  onCancelPendingCloud,
+  onResubmitRejectedCloud,
+  onSelectDemoMember,
+  onCreateLocalDemoFarmer,
 }) => {
-  const [selectedOption, setSelectedOption] = useState<LoginOption | null>(null);
-  const [farmerStep, setFarmerStep] = useState<1 | 2>(1);
+  const [isSigningInGoogle, setIsSigningInGoogle] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
 
-  // Farmer registration state (Identitas Diri + Data Kebun)
+  // 2-step farmer form (used for Cloud onboarding OR optional local offline demo)
+  const [formMode, setFormMode] = useState<'none' | 'cloud' | 'local'>('none');
+  const [farmerStep, setFarmerStep] = useState<1 | 2>(1);
   const [displayName, setDisplayName] = useState('');
   const [village, setVillage] = useState('');
   const [phone, setPhone] = useState('');
-  const [recoveryPin, setRecoveryPin] = useState('');
   const [blockName, setBlockName] = useState('Blok A1 · Kebun Utama');
   const [hectares, setHectares] = useState('3.5');
   const [plantingYear, setPlantingYear] = useState('2017');
   const [palmCount, setPalmCount] = useState('476');
   const [soilType, setSoilType] = useState<'Mineral' | 'Gambut' | 'Bukit'>('Mineral');
   const [variety, setVariety] = useState<string>('DxP PPKS 540');
-  const [savedFarmers, setSavedFarmers] = useState<CoopMemberSummary[]>([]);
   const [farmerError, setFarmerError] = useState<string | null>(null);
   const [isSubmittingFarmer, setIsSubmittingFarmer] = useState(false);
+  const [isCancellingPending, setIsCancellingPending] = useState(false);
 
-  // Cross-device farmer recovery (Kode Anggota + PIN 4 angka)
-  const [showRecoverForm, setShowRecoverForm] = useState(false);
-  const [recoverMemberCode, setRecoverMemberCode] = useState('');
-  const [recoverPin, setRecoverPin] = useState('');
-  const [recoverError, setRecoverError] = useState<string | null>(null);
-  const [isRecovering, setIsRecovering] = useState(false);
-
-  // Admin / Owner login state
-  const [adminStatus, setAdminStatus] = useState<AdminServerStatus | null>(null);
-  const [statusLoading, setStatusLoading] = useState(false);
-  const [adminPassword, setAdminPassword] = useState('');
-  const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
-  const [showAdminPassword, setShowAdminPassword] = useState(false);
-  const [adminError, setAdminError] = useState<string | null>(null);
-  const [isSubmittingAdmin, setIsSubmittingAdmin] = useState(false);
+  // Offline local demo profiles (only shown when not signed in with Google)
+  const [showDemoSection, setShowDemoSection] = useState(false);
+  const [demoProfiles, setDemoProfiles] = useState<CoopMemberSummary[]>([]);
 
   useEffect(() => {
-    loadStoredFarmers()
-      .then(setSavedFarmers)
-      .catch(() => setSavedFarmers([]));
-  }, [pendingApproval]);
+    if (!cloudAuthUser) {
+      loadLocalDemoProfiles()
+        .then(setDemoProfiles)
+        .catch(() => setDemoProfiles([]));
+    }
+  }, [cloudAuthUser]);
 
-  // While waiting for Admin approval, enforce displaying ONLY the initial login screen
+  // Sync form state when Cloud onboarding becomes active
   useEffect(() => {
-    if (pendingApproval) {
-      setSelectedOption(null);
+    if (cloudAuthUser && cloudOnboardingNeeded) {
+      setFormMode('cloud');
       setFarmerStep(1);
       setFarmerError(null);
-      setShowRecoverForm(false);
-    }
-  }, [pendingApproval]);
-
-  const fetchAdminStatus = async () => {
-    setStatusLoading(true);
-    setAdminError(null);
-    try {
-      const res = await fetch('/api/admin/status');
-      if (!res.ok) throw new Error('Gagal memeriksa status server Admin.');
-      const data = (await res.json()) as AdminServerStatus;
-      setAdminStatus(data);
-    } catch {
-      setAdminStatus(null);
-      setAdminError('Tidak dapat terhubung ke server untuk memeriksa akses Admin.');
-    } finally {
-      setStatusLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (selectedOption === 'admin') {
-      fetchAdminStatus();
-    }
-  }, [selectedOption]);
-
-  const handleSelectRole = (role: LoginOption) => {
-    setSelectedOption(role);
-    setFarmerError(null);
-    setAdminError(null);
-    if (role === 'farmer') {
+      setDisplayName((prev) => prev || cloudAuthUser.displayName || '');
+    } else if (cloudAuthUser && pendingCloudMember) {
+      setFormMode('none');
       setFarmerStep(1);
+      setFarmerError(null);
+    } else if (!cloudAuthUser && formMode === 'cloud') {
+      setFormMode('none');
+      setFarmerStep(1);
+      setFarmerError(null);
+    }
+  }, [cloudAuthUser, cloudOnboardingNeeded, pendingCloudMember, formMode]);
+
+  const handleGoogleClick = async () => {
+    setLocalError(null);
+    setIsSigningInGoogle(true);
+    try {
+      await onGoogleSignIn();
+    } catch (err) {
+      setLocalError(
+        err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.'
+      );
+    } finally {
+      setIsSigningInGoogle(false);
     }
   };
 
@@ -162,10 +136,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       setFarmerError(stepErr);
       return;
     }
-    if (recoveryPin.trim() !== '' && !/^\d{4}$/.test(recoveryPin.trim())) {
-      setFarmerError('PIN pindah HP harus tepat 4 angka (contoh: 2580), atau kosongkan jika belum perlu.');
-      return;
-    }
     setFarmerStep(2);
   };
 
@@ -181,7 +151,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       displayName: displayName.trim(),
       village: village.trim(),
       phone: phone.trim() || undefined,
-      pin: recoveryPin.trim() || undefined,
       blockName: blockName.trim(),
       hectares: Number(hectares),
       plantingYear: Number(plantingYear),
@@ -198,13 +167,16 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
     setIsSubmittingFarmer(true);
     try {
-      await onFarmerRegister(payload);
-      setSelectedOption(null);
+      if (formMode === 'cloud') {
+        await onCloudFarmerRegister(payload);
+      } else {
+        await onCreateLocalDemoFarmer(payload);
+      }
+      setFormMode('none');
       setFarmerStep(1);
       setDisplayName('');
       setVillage('');
       setPhone('');
-      setRecoveryPin('');
     } catch (submitErr) {
       setFarmerError(
         submitErr instanceof Error ? submitErr.message : 'Gagal menyimpan data petani.'
@@ -214,74 +186,25 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
   };
 
-  const handleRecoverSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setRecoverError(null);
-    const validationErr = validateFarmerRecoveryInput(recoverMemberCode, recoverPin);
-    if (validationErr) {
-      setRecoverError(validationErr);
-      return;
-    }
-    setIsRecovering(true);
+  const handleCancelPending = async () => {
+    setLocalError(null);
+    setIsCancellingPending(true);
     try {
-      const result = await recoverFarmerAccountFromCoop(recoverMemberCode, recoverPin);
-      if (result.status === 'pending') {
-        await onPendingRecoverySession(result.member, result.farmerToken);
-        return;
-      }
-      await onSelectSavedFarmer(result.member);
+      await onCancelPendingCloud();
     } catch (err) {
-      setRecoverError(err instanceof Error ? err.message : 'Gagal membuka akun petani.');
+      setLocalError(
+        err instanceof Error ? err.message : 'Gagal membatalkan pendaftaran.'
+      );
     } finally {
-      setIsRecovering(false);
+      setIsCancellingPending(false);
     }
   };
 
-  const handleAdminSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAdminError(null);
+  const showTwoStepForm =
+    (cloudAuthUser && cloudOnboardingNeeded && formMode === 'cloud') ||
+    (!cloudAuthUser && formMode === 'local');
 
-    if (!adminStatus) {
-      await fetchAdminStatus();
-      return;
-    }
-
-    const isClaimMode = !adminStatus.isReady;
-    const validationErr = validateAdminPasswordInput(
-      adminPassword,
-      isClaimMode ? adminConfirmPassword : undefined
-    );
-    if (validationErr) {
-      setAdminError(validationErr);
-      return;
-    }
-
-    setIsSubmittingAdmin(true);
-    try {
-      const endpoint = isClaimMode ? '/api/admin/claim' : '/api/admin/login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'SawitKas',
-        },
-        body: JSON.stringify({ password: adminPassword }),
-      });
-      const body = (await res.json()) as { token?: string; error?: string };
-      if (!res.ok || !body.token) {
-        setAdminError(body.error || 'Password Admin / Owner tidak sesuai.');
-        return;
-      }
-      setAdminPassword('');
-      setAdminConfirmPassword('');
-      await onAdminLogin(body.token);
-    } catch {
-      setAdminError('Gagal memverifikasi password Admin ke server.');
-    } finally {
-      setIsSubmittingAdmin(false);
-    }
-  };
+  const combinedError = localError || authError;
 
   return (
     <div className="min-h-screen bg-[#F7F8F5] text-[#11221B] flex flex-col">
@@ -310,147 +233,138 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
       {/* Main Centered View */}
       <main className="flex-1 max-w-2xl w-full mx-auto px-4 sm:px-6 py-8 lg:py-12 flex items-start justify-center">
-        {/* VIEW 0: Initial Role Selection Page */}
-        {selectedOption === null && (
+        {/* VIEW A: Pending / Rejected Cloud Approval Card */}
+        {cloudAuthUser && pendingCloudMember && !cloudOnboardingNeeded && (
           <section className="w-full bg-white border border-[#E2E6DF] rounded-2xl p-6 sm:p-8 space-y-6">
-            <div>
-              <p className="text-sm font-semibold text-[#15803D] mb-2">
-                Buku Kas Perkebunan Kelapa Sawit · Tersimpan Aman
-              </p>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#11221B] text-balance leading-[1.2]">
-                Koperasi Mentari Harapan Sejahtera
-              </h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-sm font-semibold text-[#15803D]">
+                {DEFAULT_COOP_NAME}
+              </span>
+              <button
+                type="button"
+                onClick={onGoogleSignOut}
+                className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700 inline-flex items-center gap-1.5"
+              >
+                <LogOut className="w-4 h-4" />
+                Ganti Akun Google
+              </button>
             </div>
 
-            {!isOnline && (
-              <div className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-sm font-medium">
-                <WifiOff className="w-5 h-5 shrink-0" />
-                <span>
-                  HP sedang tanpa sinyal. Akun yang sudah disetujui tetap dapat dibuka, namun pendaftaran akun baru memerlukan internet untuk persetujuan Admin.
-                </span>
+            {pendingCloudMember.approvalStatus === 'rejected' ? (
+              <div
+                role="alert"
+                className="p-5 rounded-xl bg-red-50 border border-red-200 text-red-950 space-y-3"
+              >
+                <p className="text-base font-bold text-red-900">
+                  Pendaftaran Ditolak oleh Admin Koperasi
+                </p>
+                <p className="text-sm text-red-900">
+                  {pendingCloudMember.rejectionReason ||
+                    'Permintaan pendaftaran akun Anda ditolak. Periksa kembali identitas dan data kebun lalu ajukan ulang.'}
+                </p>
+                <div className="flex flex-wrap gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={onResubmitRejectedCloud}
+                    className="h-11 px-4 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold"
+                  >
+                    Perbaiki & Ajukan Ulang
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isCancellingPending}
+                    onClick={handleCancelPending}
+                    className="h-11 px-4 rounded-xl bg-white border border-red-300 hover:bg-red-100/50 text-sm font-semibold text-red-900"
+                  >
+                    {isCancellingPending ? 'Menghapus...' : 'Hapus Pengajuan'}
+                  </button>
+                </div>
               </div>
-            )}
-
-            {pendingApproval && (
+            ) : (
               <div
                 role="status"
                 aria-live="polite"
-                className="p-4 sm:p-5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 space-y-3"
+                className="p-5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 space-y-4"
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-start gap-2.5">
-                    <Clock className="w-5 h-5 text-[#C2410C] shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-sm font-bold text-[#11221B]">
-                        Menunggu Persetujuan Admin / Owner
+                <div className="flex items-start gap-3">
+                  <Clock className="w-5 h-5 text-[#C2410C] shrink-0 mt-0.5" />
+                  <div>
+                    <h1 className="text-lg font-bold text-[#11221B]">
+                      Menunggu Persetujuan Admin / Owner
+                    </h1>
+                    <p className="text-sm text-slate-800 mt-1 leading-relaxed">
+                      Pendaftaran <strong className="text-[#11221B]">{pendingCloudMember.displayName}</strong>{' '}
+                      <span className="font-mono">({pendingCloudMember.memberCode})</span>{' '}
+                      sedang ditinjau. Halaman ini akan otomatis membuka Buku Kas begitu Admin menyetujui, tanpa perlu login ulang.
+                    </p>
+                    {cloudAuthUser.email && (
+                      <p className="text-xs text-slate-600 mt-2 font-mono">
+                        Akun Google: {cloudAuthUser.email}
                       </p>
-                      <p className="text-sm text-slate-800 mt-1">
-                        Pendaftaran <strong className="text-[#11221B]">{pendingApproval.displayName}</strong>{' '}
-                        <span className="font-mono">({pendingApproval.memberCode})</span> sedang ditinjau. Halaman ini akan otomatis masuk ke Buku Kas begitu Admin menyetujui, tanpa perlu login ulang.
-                      </p>
-                    </div>
+                    )}
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-amber-200/80">
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-amber-200/80">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#15803D]">
-                    {wsConnected ? (
+                    {isOnline ? (
                       <>
                         <Wifi className="w-4 h-4" />
-                        Terhubung real-time · Auto-sinkron aktif
+                        Tersinkron real-time Firebase · Auto-masuk aktif
                       </>
-                    ) : isOnline ? (
-                      'Menyambungkan koneksi real-time...'
                     ) : (
-                      'Menunggu sinyal internet kembali aktif'
+                      <>
+                        <WifiOff className="w-4 h-4 text-[#C2410C]" />
+                        Menunggu sinyal internet kembali aktif
+                      </>
                     )}
                   </span>
                   <button
                     type="button"
-                    onClick={onCancelPendingWait}
-                    className="h-10 px-3.5 rounded-xl bg-white border border-amber-300 hover:bg-amber-100/60 text-xs sm:text-sm font-semibold text-[#11221B]"
+                    disabled={isCancellingPending || !isOnline}
+                    onClick={handleCancelPending}
+                    className="h-10 px-3.5 rounded-xl bg-white border border-amber-300 hover:bg-amber-100/60 disabled:opacity-50 text-xs sm:text-sm font-semibold text-[#11221B]"
                   >
-                    Batalkan / Daftar Ulang
+                    {isCancellingPending ? 'Membatalkan...' : 'Batalkan / Daftar Ulang'}
                   </button>
                 </div>
               </div>
             )}
 
-            {!pendingApproval && pendingRejectionNotice && (
-              <div
-                role="alert"
-                className="flex items-start justify-between gap-3 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-red-900 text-sm"
-              >
-                <span>{pendingRejectionNotice}</span>
-                <button
-                  type="button"
-                  onClick={onClearRejectionNotice}
-                  className="font-bold hover:underline shrink-0"
-                >
-                  Tutup
-                </button>
-              </div>
-            )}
-
-            {authError && (
+            {combinedError && (
               <p role="alert" className="text-sm text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-3">
-                {authError}
+                {combinedError}
               </p>
             )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5" role="group" aria-label="Pilihan Masuk Akun">
-              <button
-                type="button"
-                onClick={() => handleSelectRole('farmer')}
-                className="text-left p-5 rounded-xl border-2 border-[#E2E6DF] bg-white hover:border-[#15803D] hover:bg-emerald-50/40 transition"
-              >
-                <div className="flex items-center justify-between">
-                  <Sprout className="w-6 h-6 text-[#15803D]" />
-                  <ArrowRight className="w-5 h-5 text-slate-500" />
-                </div>
-                <p className="mt-3 text-base font-bold text-[#11221B]">
-                  Masuk sebagai Petani / Anggota
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSelectRole('admin')}
-                className="text-left p-5 rounded-xl border-2 border-[#E2E6DF] bg-white hover:border-[#11221B] hover:bg-slate-50 transition"
-              >
-                <div className="flex items-center justify-between">
-                  <KeyRound className="w-6 h-6 text-[#11221B]" />
-                  <ArrowRight className="w-5 h-5 text-slate-500" />
-                </div>
-                <p className="mt-3 text-base font-bold text-[#11221B]">
-                  Masuk sebagai Admin / Owner
-                </p>
-              </button>
-            </div>
-
-            <div className="pt-4 border-t border-[#E2E6DF] flex items-center text-sm text-slate-700">
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <Shield className="w-4 h-4 text-[#15803D]" />
-                Data Terkunci Aman
-              </span>
-            </div>
           </section>
         )}
 
-        {/* VIEW 1: Dedicated Farmer Step 1 Screen (1. Identitas Diri Petani) */}
-        {selectedOption === 'farmer' && farmerStep === 1 && (
+        {/* VIEW B: 2-Step Farmer Form (Cloud Onboarding or Local Offline Profile) */}
+        {showTwoStepForm && farmerStep === 1 && (
           <section className="w-full bg-white border border-[#E2E6DF] rounded-2xl p-6 sm:p-8 space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedOption(null);
-                  setFarmerError(null);
-                }}
-                className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                Pilihan Masuk
-              </button>
+              {formMode === 'cloud' ? (
+                <button
+                  type="button"
+                  onClick={onGoogleSignOut}
+                  className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5"
+                >
+                  <LogOut className="w-4 h-4" />
+                  Ganti Akun Google
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFormMode('none');
+                    setFarmerError(null);
+                  }}
+                  className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  Kembali
+                </button>
+              )}
               <span className="text-sm font-semibold text-[#15803D]">
                 Langkah 1 dari 2
               </span>
@@ -461,7 +375,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 1. Identitas Diri Petani
               </h1>
               <p className="text-sm text-slate-700 mt-1">
-                {DEFAULT_COOP_NAME}
+                {formMode === 'cloud' && cloudAuthUser?.email
+                  ? `Terhubung dengan Google (${cloudAuthUser.email}) · ${DEFAULT_COOP_NAME}`
+                  : `Profil Offline Lokal Perangkat · ${DEFAULT_COOP_NAME}`}
               </p>
             </div>
 
@@ -511,22 +427,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     className="w-full h-12 px-3.5 rounded-xl border border-[#E2E6DF] text-base font-mono focus:outline-none focus:border-[#15803D]"
                   />
                 </div>
-
-                <div className="sm:col-span-2">
-                  <label htmlFor="farmer-recovery-pin" className="block text-sm font-semibold text-[#11221B] mb-1">
-                    PIN 4 Angka untuk Pindah HP (disarankan)
-                  </label>
-                  <input
-                    id="farmer-recovery-pin"
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={4}
-                    value={recoveryPin}
-                    onChange={(e) => setRecoveryPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                    placeholder="Contoh: 2580 (dipakai jika nanti ganti HP)"
-                    className="w-full h-12 px-3.5 rounded-xl border border-[#E2E6DF] text-base font-mono tracking-widest focus:outline-none focus:border-[#15803D]"
-                  />
-                </div>
               </div>
 
               {farmerError && (
@@ -543,108 +443,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 <ArrowRight className="w-5 h-5" />
               </button>
             </form>
-
-            {/* Cross-device Kode Anggota + PIN recovery option */}
-            <div className="pt-4 border-t border-[#E2E6DF] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-sm font-semibold text-[#11221B]">
-                  Ganti HP atau sudah punya Kode Anggota?
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowRecoverForm((prev) => !prev);
-                    setRecoverError(null);
-                  }}
-                  className="text-sm font-bold text-[#15803D] hover:underline"
-                >
-                  {showRecoverForm ? 'Tutup Form' : 'Masuk pakai Kode & PIN'}
-                </button>
-              </div>
-
-              {showRecoverForm && (
-                <form onSubmit={handleRecoverSubmit} className="p-4 rounded-xl bg-[#F7F8F5] border border-[#E2E6DF] space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label htmlFor="recover-code" className="block text-sm font-semibold text-[#11221B] mb-1">
-                        Kode Anggota Koperasi
-                      </label>
-                      <input
-                        id="recover-code"
-                        type="text"
-                        value={recoverMemberCode}
-                        onChange={(e) => setRecoverMemberCode(e.target.value.toUpperCase())}
-                        placeholder="Contoh: KSM-019"
-                        required
-                        className="w-full h-11 px-3 rounded-xl border border-[#E2E6DF] bg-white text-base font-mono uppercase focus:outline-none focus:border-[#15803D]"
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="recover-pin" className="block text-sm font-semibold text-[#11221B] mb-1">
-                        PIN 4 Angka
-                      </label>
-                      <input
-                        id="recover-pin"
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={4}
-                        value={recoverPin}
-                        onChange={(e) => setRecoverPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                        placeholder="4 digit PIN"
-                        required
-                        className="w-full h-11 px-3 rounded-xl border border-[#E2E6DF] bg-white text-base font-mono tracking-widest focus:outline-none focus:border-[#15803D]"
-                      />
-                    </div>
-                  </div>
-                  {!isOnline && (
-                    <p className="text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2">
-                      HP sedang offline. Sambungkan internet terlebih dahulu untuk memulihkan akun dengan Kode Anggota & PIN.
-                    </p>
-                  )}
-                  {recoverError && (
-                    <p role="alert" className="text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
-                      {recoverError}
-                    </p>
-                  )}
-                  <button
-                    type="submit"
-                    disabled={isRecovering || !isOnline}
-                    className="w-full h-12 rounded-xl bg-[#11221B] hover:bg-[#1D352B] disabled:opacity-50 text-white text-sm font-bold"
-                  >
-                    {isRecovering ? 'Memulihkan Catatan...' : 'Buka Buku Kas Saya'}
-                  </button>
-                </form>
-              )}
-            </div>
-
-            {savedFarmers.length > 0 && (
-              <div className="pt-4 border-t border-[#E2E6DF] space-y-2.5">
-                <p className="text-sm font-semibold text-slate-700 flex items-center gap-2">
-                  <UserCheck className="w-4 h-4 text-[#15803D]" />
-                  Sudah pernah daftar di perangkat ini? Pilih nama Anda:
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {savedFarmers.map((m) => (
-                    <button
-                      key={m.uid}
-                      type="button"
-                      onClick={() => onSelectSavedFarmer(m)}
-                      className="text-left px-3.5 py-2.5 rounded-xl border border-[#E2E6DF] hover:border-[#15803D] hover:bg-emerald-50/40 transition"
-                    >
-                      <p className="text-sm font-bold text-[#11221B]">{m.displayName}</p>
-                      <p className="text-xs text-slate-700 font-mono">
-                        {m.memberCode} · {m.totalHectares} Ha{m.village ? ` · ${m.village}` : ''}
-                      </p>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </section>
         )}
 
-        {/* VIEW 2: Dedicated Farmer Step 2 Screen (2. Data Kebun Kelapa Sawit) */}
-        {selectedOption === 'farmer' && farmerStep === 2 && (
+        {showTwoStepForm && farmerStep === 2 && (
           <section className="w-full bg-white border border-[#E2E6DF] rounded-2xl p-6 sm:p-8 space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <button
@@ -778,9 +580,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 </div>
               </div>
 
-              {!isOnline && (
+              {formMode === 'cloud' && !isOnline && (
                 <p className="text-sm font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
-                  HP sedang offline. Sambungkan internet untuk mengirim permintaan persetujuan akun baru ke Admin / Owner Koperasi.
+                  HP sedang offline. Sambungkan internet untuk mengirim permintaan pendaftaran akun baru ke Admin Koperasi.
                 </p>
               )}
 
@@ -805,141 +607,146 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
                 <button
                   type="submit"
-                  disabled={isSubmittingFarmer || !isOnline}
+                  disabled={isSubmittingFarmer || (formMode === 'cloud' && !isOnline)}
                   className="flex-1 h-14 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-base font-bold flex items-center justify-center gap-2 transition"
                 >
                   <Sprout className="w-5 h-5" />
-                  {isSubmittingFarmer ? 'Mengirim Permintaan...' : 'Ajukan Pendaftaran ke Admin'}
+                  {isSubmittingFarmer
+                    ? 'Menyimpan...'
+                    : formMode === 'cloud'
+                      ? 'Ajukan Pendaftaran ke Admin'
+                      : 'Simpan Profil Lokal & Masuk'}
                 </button>
               </div>
             </form>
           </section>
         )}
 
-        {/* VIEW 3: Dedicated Admin / Owner Login Screen */}
-        {selectedOption === 'admin' && (
+        {/* VIEW C: Initial Welcome & Google Sign-In Card */}
+        {!cloudAuthUser && formMode === 'none' && (
           <section className="w-full bg-white border border-[#E2E6DF] rounded-2xl p-6 sm:p-8 space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedOption(null);
-                  setAdminError(null);
-                }}
-                className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                Pilihan Masuk
-              </button>
-              <span className="text-sm font-medium text-slate-700">
+            <div>
+              <p className="text-sm font-semibold text-[#15803D] mb-2">
+                Buku Kas Perkebunan Kelapa Sawit · Tersinkron Aman
+              </p>
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#11221B] text-balance leading-[1.2]">
                 {DEFAULT_COOP_NAME}
-              </span>
+              </h1>
+              <p className="text-sm text-slate-700 mt-2 leading-relaxed">
+                Masuk dengan akun Google untuk menyinkronkan catatan panen dan biaya kebun Anda antar perangkat secara gratis dan terenkripsi.
+              </p>
             </div>
 
-            {statusLoading ? (
-              <p className="text-sm text-slate-700 py-4">
-                Memeriksa status akses Admin / Owner...
-              </p>
-            ) : (
-              <form onSubmit={handleAdminSubmit} className="space-y-4">
-                <div>
-                  <h1 className="text-2xl font-bold text-[#11221B]">
-                    {adminStatus && !adminStatus.isReady
-                      ? 'Pengaturan Awal Password Admin / Owner'
-                      : 'Masuk sebagai Admin / Owner Koperasi'}
-                  </h1>
-                  {adminStatus && !adminStatus.isReady && (
-                    <p className="text-sm text-slate-700 mt-1">
-                      Password khusus Admin belum diatur. Masukkan password khusus Admin Anda di bawah untuk mengaktifkannya pertama kali.
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between">
-                  <label htmlFor="admin-password" className="text-sm font-semibold text-[#11221B]">
-                    {adminStatus && !adminStatus.isReady
-                      ? 'Buat Password Khusus Admin / Owner'
-                      : 'Password Khusus Admin / Owner'}
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowAdminPassword((prev) => !prev)}
-                    className="text-sm font-medium text-[#15803D] inline-flex items-center gap-1.5"
-                  >
-                    {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    {showAdminPassword ? 'Sembunyikan' : 'Lihat Password'}
-                  </button>
-                </div>
-
-                <input
-                  id="admin-password"
-                  type={showAdminPassword ? 'text' : 'password'}
-                  value={adminPassword}
-                  onChange={(e) => setAdminPassword(e.target.value)}
-                  placeholder="Masukkan password Admin / Owner"
-                  autoComplete={adminStatus && !adminStatus.isReady ? 'new-password' : 'current-password'}
-                  required
-                  className="w-full h-12 px-3.5 rounded-xl border border-[#E2E6DF] text-base font-mono focus:outline-none focus:border-[#11221B]"
-                />
-
-                {adminStatus && !adminStatus.isReady && (
-                  <div>
-                    <label htmlFor="admin-password-confirm" className="block text-sm font-semibold text-[#11221B] mb-1">
-                      Ketik Ulang Password Admin
-                    </label>
-                    <input
-                      id="admin-password-confirm"
-                      type={showAdminPassword ? 'text' : 'password'}
-                      value={adminConfirmPassword}
-                      onChange={(e) => setAdminConfirmPassword(e.target.value)}
-                      placeholder="Ketik ulang password"
-                      autoComplete="new-password"
-                      required
-                      className="w-full h-12 px-3.5 rounded-xl border border-[#E2E6DF] text-base font-mono focus:outline-none focus:border-[#11221B]"
-                    />
-                  </div>
-                )}
-
-                {!isOnline && (
-                  <p className="text-sm font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
-                    Perangkat sedang offline. Sambungkan internet untuk memverifikasi akses Admin / Owner.
-                  </p>
-                )}
-
-                {adminError && (
-                  <div role="alert" className="text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
-                    <span>{adminError}</span>
-                    {!adminStatus && isOnline && (
-                      <button
-                        type="button"
-                        onClick={fetchAdminStatus}
-                        className="font-bold underline shrink-0"
-                      >
-                        Coba Lagi
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={isSubmittingAdmin || !isOnline}
-                  className="w-full h-14 rounded-xl bg-[#11221B] hover:bg-[#1D352B] disabled:opacity-50 text-white text-base font-bold flex items-center justify-center gap-2 transition"
-                >
-                  <KeyRound className="w-5 h-5" />
-                  {isSubmittingAdmin
-                    ? 'Memverifikasi Akses...'
-                    : adminStatus && !adminStatus.isReady
-                      ? 'Aktifkan Password & Masuk Admin'
-                      : 'Masuk sebagai Admin / Owner'}
-                </button>
-              </form>
+            {!isOnline && (
+              <div className="flex items-center gap-2.5 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-sm font-medium">
+                <WifiOff className="w-5 h-5 shrink-0" />
+                <span>
+                  HP sedang tanpa sinyal. Gunakan Mode Offline Lokal di bawah untuk membuka catatan di perangkat, atau sambungkan internet untuk masuk akun Google.
+                </span>
+              </div>
             )}
 
-            <div className="pt-4 border-t border-[#E2E6DF] flex items-center text-sm text-slate-700">
+            {combinedError && (
+              <p role="alert" className="text-sm text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-3">
+                {combinedError}
+              </p>
+            )}
+
+            <div className="space-y-3">
+              <button
+                type="button"
+                disabled={isSigningInGoogle || !isOnline}
+                onClick={handleGoogleClick}
+                className="w-full h-14 px-5 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-base font-bold flex items-center justify-center gap-3 transition"
+              >
+                <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M21.35 11.1H12v3.8h5.35c-.23 1.24-.94 2.3-2 3.01v2.5h3.23c1.89-1.74 2.77-4.3 2.77-7.31 0-.67-.06-1.34-.18-2z"
+                  />
+                  <path
+                    fill="currentColor"
+                    d="M12 22c2.7 0 4.96-.89 6.62-2.41l-3.23-2.5c-.9.6-2.05.96-3.39.96-2.61 0-4.82-1.76-5.61-4.13H3.06v2.58A9.99 9.99 0 0 0 12 22z"
+                  />
+                  <path
+                    fill="currentColor"
+                    d="M6.39 13.92A6.01 6.01 0 0 1 6.08 12c0-.67.12-1.31.31-1.92V7.5H3.06A9.99 9.99 0 0 0 2 12c0 1.61.39 3.14 1.06 4.5l3.33-2.58z"
+                  />
+                  <path
+                    fill="currentColor"
+                    d="M12 5.95c1.47 0 2.79.51 3.83 1.5l2.87-2.87C16.95 2.95 14.7 2 12 2 8.09 2 4.71 4.24 3.06 7.5l3.33 2.58C7.18 7.71 9.39 5.95 12 5.95z"
+                  />
+                </svg>
+                {isSigningInGoogle ? 'Menghubungkan ke Google...' : 'Masuk / Daftar dengan Google'}
+              </button>
+              <p className="text-xs text-slate-600 text-center">
+                Admin / Owner Koperasi dan Petani cukup masuk memakai tombol Google di atas.
+              </p>
+            </div>
+
+            {/* Collapsible Local / Offline Demo Mode */}
+            <div className="pt-4 border-t border-[#E2E6DF] space-y-3">
+              <button
+                type="button"
+                onClick={() => setShowDemoSection((prev) => !prev)}
+                className="w-full flex items-center justify-between gap-2 text-sm font-semibold text-slate-700 hover:text-[#11221B]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <UserCheck className="w-4 h-4 text-[#15803D]" />
+                  Coba Mode Offline / Demo Perangkat (Tanpa Login Google)
+                </span>
+                {showDemoSection ? (
+                  <ChevronUp className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </button>
+
+              {showDemoSection && (
+                <div className="p-4 rounded-xl bg-[#F7F8F5] border border-[#E2E6DF] space-y-3">
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    Data demo tersimpan hanya di HP/browser ini dan tidak dikirim ke cloud koperasi.
+                  </p>
+                  {demoProfiles.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {demoProfiles.map((m) => (
+                        <button
+                          key={m.uid}
+                          type="button"
+                          onClick={() => onSelectDemoMember(m)}
+                          className="text-left px-3.5 py-2.5 rounded-xl border border-[#E2E6DF] bg-white hover:border-[#15803D] hover:bg-emerald-50/40 transition"
+                        >
+                          <p className="text-sm font-bold text-[#11221B]">{m.displayName}</p>
+                          <p className="text-xs text-slate-700 font-mono">
+                            {m.memberCode} · {m.totalHectares} Ha · {m.role === 'pengurus' ? 'Pengurus' : 'Petani'}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormMode('local');
+                      setFarmerStep(1);
+                      setFarmerError(null);
+                      setDisplayName('');
+                      setVillage('');
+                      setPhone('');
+                    }}
+                    className="w-full h-11 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-[#11221B] inline-flex items-center justify-center gap-2"
+                  >
+                    <Sprout className="w-4 h-4 text-[#15803D]" />
+                    Buat Profil Offline Baru di Perangkat Ini
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-2 flex items-center text-sm text-slate-700">
               <span className="inline-flex items-center gap-1.5 font-medium">
                 <Shield className="w-4 h-4 text-[#15803D]" />
-                Data Terkunci Aman
+                Data Terkunci Aman · AES-256-GCM
               </span>
             </div>
           </section>

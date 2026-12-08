@@ -63,9 +63,10 @@ export function formatShortMonthLabel(monthKey: string): string {
 }
 
 export function formatIdr(amount: number): string {
-  const abs = Math.round(Math.abs(amount));
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const abs = Math.round(Math.abs(safe));
   const formatted = abs.toLocaleString('id-ID');
-  return amount < 0 ? `-Rp ${formatted}` : `Rp ${formatted}`;
+  return safe < 0 ? `-Rp ${formatted}` : `Rp ${formatted}`;
 }
 
 export function formatNumber(value: number, decimals = 0): string {
@@ -208,39 +209,41 @@ export function generateMonthlyReport(
 export function analyzeHarvestProfitability(
   transactions: DecryptedTransaction[]
 ): HarvestProfitabilityItem[] {
-  const directExpenseByMonthBlock = new Map<string, number>();
-  const directTbsByMonthBlock = new Map<string, number>();
-  const monthlyTbsByMonth = new Map<string, number>();
+  const directExpenseByMemberMonthBlock = new Map<string, number>();
+  const directTbsByMemberMonthBlock = new Map<string, number>();
+  const monthlyTbsByMemberMonth = new Map<string, number>();
 
   for (const tx of transactions) {
-    const blockKey = `${tx.monthKey}::${tx.payload.blockId || 'unknown'}`;
+    const memberMonthKey = `${tx.memberId}::${tx.monthKey}`;
+    const blockKey = `${tx.memberId}::${tx.monthKey}::${tx.payload.blockId || 'unknown'}`;
     if (tx.txType === 'expense') {
-      directExpenseByMonthBlock.set(
+      directExpenseByMemberMonthBlock.set(
         blockKey,
-        (directExpenseByMonthBlock.get(blockKey) || 0) + tx.payload.netAmount
+        (directExpenseByMemberMonthBlock.get(blockKey) || 0) + tx.payload.netAmount
       );
     } else if ((tx.payload.tbsWeightKg || 0) > 0) {
       const weight = tx.payload.tbsWeightKg || 0;
-      directTbsByMonthBlock.set(
+      directTbsByMemberMonthBlock.set(
         blockKey,
-        (directTbsByMonthBlock.get(blockKey) || 0) + weight
+        (directTbsByMemberMonthBlock.get(blockKey) || 0) + weight
       );
-      monthlyTbsByMonth.set(
-        tx.monthKey,
-        (monthlyTbsByMonth.get(tx.monthKey) || 0) + weight
+      monthlyTbsByMemberMonth.set(
+        memberMonthKey,
+        (monthlyTbsByMemberMonth.get(memberMonthKey) || 0) + weight
       );
     }
   }
 
-  // Expenses for blocks without harvests in the same month fall into the shared monthly pool
-  const sharedPoolExpenseByMonth = new Map<string, number>();
-  for (const [blockKey, expenseAmount] of directExpenseByMonthBlock.entries()) {
-    const [monthKey] = blockKey.split('::');
-    const blockHarvestWeight = directTbsByMonthBlock.get(blockKey) || 0;
+  // Expenses for blocks without harvests in the same month fall into that member's shared monthly pool
+  const sharedPoolExpenseByMemberMonth = new Map<string, number>();
+  for (const [blockKey, expenseAmount] of directExpenseByMemberMonthBlock.entries()) {
+    const [memberId, monthKey] = blockKey.split('::');
+    const memberMonthKey = `${memberId}::${monthKey}`;
+    const blockHarvestWeight = directTbsByMemberMonthBlock.get(blockKey) || 0;
     if (blockHarvestWeight <= 0) {
-      sharedPoolExpenseByMonth.set(
-        monthKey,
-        (sharedPoolExpenseByMonth.get(monthKey) || 0) + expenseAmount
+      sharedPoolExpenseByMemberMonth.set(
+        memberMonthKey,
+        (sharedPoolExpenseByMemberMonth.get(memberMonthKey) || 0) + expenseAmount
       );
     }
   }
@@ -251,14 +254,15 @@ export function analyzeHarvestProfitability(
 
   return harvestTx.map((tx) => {
     const weight = tx.payload.tbsWeightKg || 0;
-    const blockKey = `${tx.monthKey}::${tx.payload.blockId || 'unknown'}`;
+    const memberMonthKey = `${tx.memberId}::${tx.monthKey}`;
+    const blockKey = `${tx.memberId}::${tx.monthKey}::${tx.payload.blockId || 'unknown'}`;
 
-    const blockTotalTbs = directTbsByMonthBlock.get(blockKey) || weight;
-    const blockDirectExpense = directExpenseByMonthBlock.get(blockKey) || 0;
+    const blockTotalTbs = directTbsByMemberMonthBlock.get(blockKey) || weight;
+    const blockDirectExpense = directExpenseByMemberMonthBlock.get(blockKey) || 0;
     const directShare = blockTotalTbs > 0 ? weight / blockTotalTbs : 0;
 
-    const monthTotalTbs = monthlyTbsByMonth.get(tx.monthKey) || weight;
-    const monthSharedExpense = sharedPoolExpenseByMonth.get(tx.monthKey) || 0;
+    const monthTotalTbs = monthlyTbsByMemberMonth.get(memberMonthKey) || weight;
+    const monthSharedExpense = sharedPoolExpenseByMemberMonth.get(memberMonthKey) || 0;
     const sharedShare = monthTotalTbs > 0 ? weight / monthTotalTbs : 0;
 
     const allocatedCost = Math.round(
@@ -302,7 +306,12 @@ export function summarizeBlockProfitability(
     const netProfit = totalRevenue - totalDirectCost;
     const ha = Math.max(0.1, block.payload.hectares);
     const yieldTonPerHa = Number((totalTbsKg / 1000 / ha).toFixed(2));
-    const roiPct = totalDirectCost > 0 ? Number(((netProfit / totalDirectCost) * 100).toFixed(1)) : 100;
+    const roiPct =
+      totalDirectCost > 0
+        ? Number(((netProfit / totalDirectCost) * 100).toFixed(1))
+        : totalRevenue > 0
+          ? 100
+          : 0;
 
     return {
       blockId: block.blockId,
@@ -486,9 +495,9 @@ export function buildMonthlyReportCsv(
         escapeCsvField(t.txType === 'income' ? 'Pemasukan Panen' : 'Pengeluaran Kebun'),
         escapeCsvField(p.category),
         escapeCsvField(p.blockName),
-        p.tbsWeightKg ?? 0,
-        p.pricePerKg ?? 0,
-        p.netAmount,
+        Number.isFinite(p.tbsWeightKg) ? (p.tbsWeightKg ?? 0) : 0,
+        Number.isFinite(p.pricePerKg) ? (p.pricePerKg ?? 0) : 0,
+        Number.isFinite(p.netAmount) ? p.netAmount : 0,
         escapeCsvField(p.counterparty || ''),
         escapeCsvField(
           t.syncState === 'synced' ? 'Tersinkronisasi (Terenkripsi)' : 'Menunggu Sinkronisasi Offline'

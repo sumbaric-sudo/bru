@@ -170,9 +170,26 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   }, [isOpen, isSubmitting, onClose]);
 
   const selectedBlock = useMemo(
-    () => blocks.find((b) => b.blockId === blockId) ?? blocks[0],
-    [blocks, blockId]
+    () =>
+      blocks.find((b) => b.blockId === blockId) ??
+      (editingTransaction ? undefined : blocks[0]),
+    [blocks, blockId, editingTransaction]
   );
+
+  const missingEditingBlock = useMemo(() => {
+    if (!editingTransaction?.payload.blockId) return null;
+    if (blocks.some((b) => b.blockId === editingTransaction.payload.blockId)) return null;
+    return {
+      blockId: editingTransaction.payload.blockId,
+      name: editingTransaction.payload.blockName || 'Kebun Utama',
+    };
+  }, [editingTransaction, blocks]);
+
+  const resolvedBlockName =
+    selectedBlock?.payload.name ||
+    (editingTransaction && blockId === editingTransaction.payload.blockId
+      ? editingTransaction.payload.blockName
+      : 'Kebun Utama');
 
   const numericWeight = parseDigitsOnly(tbsWeightFormatted);
   const numericBunches = parseDigitsOnly(bunchFormatted);
@@ -202,12 +219,18 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
   const buildPayload = (): PlantationTransactionPayload => {
     const activeBlock = selectedBlock;
+    const resolvedBlockId =
+      activeBlock?.blockId ||
+      (editingTransaction && blockId === editingTransaction.payload.blockId
+        ? editingTransaction.payload.blockId
+        : 'blk-default');
+    const finalBlockName = activeBlock?.payload.name || resolvedBlockName;
     if (txType === 'income') {
       return {
         dateIso,
         category: incomeCategory,
-        blockId: activeBlock?.blockId || 'blk-default',
-        blockName: activeBlock?.payload.name || 'Kebun Utama',
+        blockId: resolvedBlockId,
+        blockName: finalBlockName,
         tbsWeightKg: numericWeight,
         bunchCount: numericBunches,
         pricePerKg: numericPrice,
@@ -222,8 +245,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     return {
       dateIso,
       category: expenseCategory,
-      blockId: activeBlock?.blockId || 'blk-default',
-      blockName: activeBlock?.payload.name || 'Kebun Utama',
+      blockId: resolvedBlockId,
+      blockName: finalBlockName,
       itemQuantity: itemQuantity.trim() || undefined,
       workerCount: workerCount ? Number(workerCount) : undefined,
       netAmount: numericExpense,
@@ -317,9 +340,16 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
               key={s.num}
               type="button"
               onClick={() => {
-                if (s.num < step || editingTransaction) {
+                if (s.num < step) {
                   setErrorMsg(null);
                   setStep(s.num as 1 | 2 | 3);
+                } else if (editingTransaction) {
+                  if (s.num === 2) {
+                    setErrorMsg(null);
+                    setStep(2);
+                  } else if (s.num === 3) {
+                    handleNextFromStep2();
+                  }
                 }
               }}
               className={`py-2 px-2 rounded-lg text-xs sm:text-sm font-semibold text-center transition ${
@@ -422,11 +452,20 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                   </label>
                   <select
                     id="tx-block"
-                    value={selectedBlock?.blockId || (blocks.length === 0 ? 'blk-default' : '')}
+                    value={
+                      selectedBlock?.blockId ||
+                      (missingEditingBlock ? missingEditingBlock.blockId : '') ||
+                      (blocks.length === 0 ? 'blk-default' : '')
+                    }
                     onChange={(e) => setBlockId(e.target.value)}
                     className="w-full h-12 px-3.5 rounded-xl border border-[#E2E6DF] text-base bg-white focus:outline-none focus:border-[#15803D]"
                   >
-                    {blocks.length === 0 ? (
+                    {missingEditingBlock && (
+                      <option value={missingEditingBlock.blockId}>
+                        {missingEditingBlock.name}
+                      </option>
+                    )}
+                    {blocks.length === 0 && !missingEditingBlock ? (
                       <option value="blk-default">Kebun Utama (Default)</option>
                     ) : (
                       blocks.map((blk) => (
@@ -789,7 +828,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                   <div className="flex justify-between gap-4">
                     <span className="text-slate-600">Tanggal & Blok</span>
                     <span className="font-medium text-[#11221B] text-right">
-                      {dateIso} · {selectedBlock?.payload.name || 'Kebun Utama'}
+                      {dateIso} · {resolvedBlockName}
                     </span>
                   </div>
                   {txType === 'income' && (

@@ -10,8 +10,8 @@ interface RequestContext {
   time: number;
 }
 
-const ADMIN_EMAIL = 'pebriadriaantoprasetia@mail.ugm.ac.id';
-const ADMIN_EMAILS = new Set<string>([ADMIN_EMAIL, 'mhskoperasi@gmail.com']);
+const ADMIN_EMAIL = 'pebriprasetia9@gmail.com';
+const ADMIN_EMAILS = new Set<string>([ADMIN_EMAIL]);
 const COOP_MANAGERS = new Set<string>(['manager-uid-1']);
 
 const isValidId = (id: unknown): id is string =>
@@ -53,9 +53,12 @@ const isValidEncryptedPayload = (p: unknown): boolean => {
 function canCreateUserProfile(ctx: RequestContext, userId: string, data: Record<string, unknown>): boolean {
   if (!isVerifiedUser(ctx) || !isValidId(userId)) return false;
   const req = ['uid', 'displayName', 'memberCode', 'cooperativeId', 'role', 'totalHectares', 'createdAt', 'updatedAt'];
-  if (!hasExactKeys(data, req, req)) return false;
+  const allowed = [...req, 'approvalStatus', 'requestedAtIso', 'approvedAtIso', 'rejectionReason'];
+  if (!hasExactKeys(data, req, allowed)) return false;
   if (data.uid !== ctx.auth?.uid || data.uid !== userId) return false;
-  if (data.role !== 'anggota' && !isPengurus(ctx)) return false;
+  if (!isPengurus(ctx)) {
+    if (data.role !== 'anggota' || data.approvalStatus !== 'pending') return false;
+  }
   if (data.createdAt !== ctx.time || data.updatedAt !== ctx.time) return false;
   return true;
 }
@@ -132,4 +135,36 @@ test('Dirty Dozen: enforces member-to-member privacy while allowing pengurus aud
   assert.equal(canReadTransaction(farmerA, { memberId: 'farmer-b' }), false);
   assert.equal(canReadTransaction(farmerA, { memberId: 'farmer-a' }), true);
   assert.equal(canReadTransaction(pengurus, { memberId: 'farmer-b' }), true);
+});
+
+test('Dirty Dozen: blocks farmer self-approval on profile creation while allowing pending registration', () => {
+  const farmerCtx: RequestContext = { auth: { uid: 'farmer-new', email: 'new@coop.id', email_verified: true }, time: 1000 };
+  assert.equal(
+    canCreateUserProfile(farmerCtx, 'farmer-new', {
+      uid: 'farmer-new',
+      displayName: 'Pak Baru',
+      memberCode: 'KSM-NEW1',
+      cooperativeId: 'coop-sawit-makmur',
+      role: 'anggota',
+      totalHectares: 3,
+      approvalStatus: 'approved',
+      createdAt: 1000,
+      updatedAt: 1000,
+    }),
+    false
+  );
+  assert.equal(
+    canCreateUserProfile(farmerCtx, 'farmer-new', {
+      uid: 'farmer-new',
+      displayName: 'Pak Baru',
+      memberCode: 'KSM-NEW1',
+      cooperativeId: 'coop-sawit-makmur',
+      role: 'anggota',
+      totalHectares: 3,
+      approvalStatus: 'pending',
+      createdAt: 1000,
+      updatedAt: 1000,
+    }),
+    true
+  );
 });

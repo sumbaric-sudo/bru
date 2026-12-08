@@ -410,7 +410,18 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
   },
 ];
 
-export async function ensureEncryptedSeedVault(): Promise<void> {
+let seedInFlight: Promise<void> | null = null;
+
+export function ensureEncryptedSeedVault(): Promise<void> {
+  if (seedInFlight) return seedInFlight;
+  seedInFlight = runSeedVaultOnce().catch((err) => {
+    seedInFlight = null;
+    throw err;
+  });
+  return seedInFlight;
+}
+
+async function runSeedVaultOnce(): Promise<void> {
   const seeded = await loadMeta<boolean>('vault_seeded_v1');
   if (seeded) return;
 
