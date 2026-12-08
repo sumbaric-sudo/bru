@@ -1,0 +1,265 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && request.auth.token.email in [
+        'pebriadriaantoprasetia@mail.ugm.ac.id',
+        'mhskoperasi@gmail.com'
+      ];
+    }
+
+    function isPengurus() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/coopManagers/$(request.auth.uid))
+      );
+    }
+
+    function isValidEncryptedPayload(payload) {
+      return payload is map
+        && payload.keys().hasAll(['alg', 'iv', 'ciphertext', 'keyVersion'])
+        && payload.keys().hasOnly(['alg', 'iv', 'ciphertext', 'keyVersion'])
+        && payload.alg == 'AES-256-GCM'
+        && payload.iv is string && payload.iv.size() >= 12 && payload.iv.size() <= 64
+        && payload.ciphertext is string && payload.ciphertext.size() >= 16 && payload.ciphertext.size() <= 16384
+        && payload.keyVersion is int && payload.keyVersion >= 1 && payload.keyVersion <= 100;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'memberCode', 'cooperativeId', 'role', 'totalHectares', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'memberCode', 'cooperativeId', 'role', 'totalHectares', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.memberCode is string && data.memberCode.size() >= 2 && data.memberCode.size() <= 32 && data.memberCode.matches('^[A-Z0-9\\-]+$')
+        && isValidId(data.cooperativeId) && data.cooperativeId.size() >= 2 && data.cooperativeId.size() <= 64
+        && data.role in ['anggota', 'pengurus']
+        && data.totalHectares is number && data.totalHectares >= 0 && data.totalHectares <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'village', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && (!('village' in data) || (data.village is string && data.village.size() <= 120))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoopManager(data, managerId) {
+      return data.keys().hasAll(['uid', 'roleTitle', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'roleTitle', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == managerId
+        && data.roleTitle is string && data.roleTitle.size() >= 2 && data.roleTitle.size() <= 64
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidKeyVault(data, memberId) {
+      return data.keys().hasAll(['memberId', 'cooperativeId', 'wrappedDekBase64', 'keyIvBase64', 'keyVersion', 'updatedAt'])
+        && data.keys().hasOnly(['memberId', 'cooperativeId', 'wrappedDekBase64', 'keyIvBase64', 'keyVersion', 'updatedAt'])
+        && isValidId(data.memberId)
+        && data.memberId == memberId
+        && isValidId(data.cooperativeId) && data.cooperativeId.size() >= 2 && data.cooperativeId.size() <= 64
+        && data.wrappedDekBase64 is string && data.wrappedDekBase64.size() >= 16 && data.wrappedDekBase64.size() <= 512
+        && data.keyIvBase64 is string && data.keyIvBase64.size() >= 12 && data.keyIvBase64.size() <= 64
+        && data.keyVersion is int && data.keyVersion >= 1 && data.keyVersion <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHarvestBlock(data, blockId) {
+      return data.keys().hasAll(['blockId', 'memberId', 'cooperativeId', 'encryptedPayload', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['blockId', 'memberId', 'cooperativeId', 'encryptedPayload', 'createdAt', 'updatedAt'])
+        && isValidId(data.blockId)
+        && data.blockId == blockId
+        && isValidId(data.memberId)
+        && isValidId(data.cooperativeId) && data.cooperativeId.size() >= 2 && data.cooperativeId.size() <= 64
+        && isValidEncryptedPayload(data.encryptedPayload)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, txId) {
+      return data.keys().hasAll(['txId', 'memberId', 'cooperativeId', 'txType', 'monthKey', 'clientCreatedIso', 'syncSource', 'encryptedPayload', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['txId', 'memberId', 'cooperativeId', 'txType', 'monthKey', 'clientCreatedIso', 'syncSource', 'encryptedPayload', 'createdAt', 'updatedAt'])
+        && isValidId(data.txId)
+        && data.txId == txId
+        && isValidId(data.memberId)
+        && isValidId(data.cooperativeId) && data.cooperativeId.size() >= 2 && data.cooperativeId.size() <= 64
+        && data.txType in ['income', 'expense']
+        && data.monthKey is string && data.monthKey.size() == 7 && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$')
+        && data.clientCreatedIso is string && data.clientCreatedIso.size() >= 10 && data.clientCreatedIso.size() <= 40
+        && data.syncSource in ['online', 'offline_queue']
+        && isValidEncryptedPayload(data.encryptedPayload)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (userId == request.auth.uid || isPengurus());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isPengurus());
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == request.auth.uid
+        && (incoming().role == 'anggota' || isPengurus())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isPengurus() || (
+            userId == request.auth.uid
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'totalHectares', 'updatedAt'])
+          )
+        );
+      allow delete: if isPengurus() && isValidId(userId);
+
+      match /private/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && (userId == request.auth.uid || isPengurus());
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId) && isValidId(docId)
+          && userId == request.auth.uid
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId) && isValidId(docId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && (
+            isPengurus() || (
+              userId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'village', 'updatedAt'])
+            )
+          );
+        allow delete: if isPengurus() && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    match /coopManagers/{managerId} {
+      allow get: if isSignedIn() && isValidId(managerId) && (managerId == request.auth.uid || isPengurus());
+      allow list: if isPengurus();
+      allow create: if isPengurus()
+        && isValidId(managerId)
+        && isValidCoopManager(incoming(), managerId)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(managerId);
+    }
+
+    match /keyVaults/{memberId} {
+      allow get: if isSignedIn() && isValidId(memberId) && (memberId == request.auth.uid || isPengurus());
+      allow list: if isSignedIn() && (resource.data.memberId == request.auth.uid || isPengurus());
+      allow create: if isVerifiedUser()
+        && isValidId(memberId)
+        && memberId == request.auth.uid
+        && isValidKeyVault(incoming(), memberId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(memberId)
+        && isValidKeyVault(incoming(), memberId)
+        && incoming().memberId == existing().memberId
+        && incoming().updatedAt == request.time
+        && (
+          isPengurus() || (
+            memberId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['wrappedDekBase64', 'keyIvBase64', 'keyVersion', 'updatedAt'])
+          )
+        );
+      allow delete: if isPengurus() && isValidId(memberId);
+    }
+
+    match /harvestBlocks/{blockId} {
+      allow get: if isSignedIn() && isValidId(blockId) && (resource.data.memberId == request.auth.uid || isPengurus());
+      allow list: if isSignedIn() && (resource.data.memberId == request.auth.uid || isPengurus());
+      allow create: if isVerifiedUser()
+        && isValidId(blockId)
+        && isValidHarvestBlock(incoming(), blockId)
+        && incoming().memberId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(blockId)
+        && isValidHarvestBlock(incoming(), blockId)
+        && incoming().memberId == existing().memberId
+        && incoming().blockId == existing().blockId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isPengurus() || (
+            existing().memberId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['encryptedPayload', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(blockId) && (existing().memberId == request.auth.uid || isPengurus());
+    }
+
+    match /transactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId) && (resource.data.memberId == request.auth.uid || isPengurus());
+      allow list: if isSignedIn() && (resource.data.memberId == request.auth.uid || isPengurus());
+      allow create: if isVerifiedUser()
+        && isValidId(txId)
+        && isValidTransaction(incoming(), txId)
+        && incoming().memberId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(txId)
+        && isValidTransaction(incoming(), txId)
+        && incoming().memberId == existing().memberId
+        && incoming().txId == existing().txId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isPengurus() || (
+            existing().memberId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['txType', 'monthKey', 'syncSource', 'encryptedPayload', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(txId) && (existing().memberId == request.auth.uid || isPengurus());
+    }
+  }
+}

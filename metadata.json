@@ -1,0 +1,8 @@
+{
+  "name": "Remix SawitKas Koperasi",
+  "description": "Aplikasi pencatatan arus kas perkebunan kelapa sawit anggota koperasi dengan enkripsi AES-256-GCM, sinkronisasi offline otomatis, laporan keuangan bulanan, dan analisis profitabilitas per panen.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
