@@ -16,6 +16,8 @@ import type { OfflineSyncStats, SecurityLockConfig } from '../types/plantation';
 import {
   hashNumericPin,
   isBiometricSupported,
+  isInEmbeddedFrame,
+  isSecurityLockEnabled,
   registerBiometricCredential,
 } from '../utils/crypto';
 
@@ -51,12 +53,21 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
   const [showPinDigits, setShowPinDigits] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const [inEmbeddedFrame] = useState(() => isInEmbeddedFrame());
+  const [isUpdatingBio, setIsUpdatingBio] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     isBiometricSupported().then(setBiometricAvailable);
   }, []);
+
+  const hasPinEnabled = Boolean(
+    securityConfig.pinEnabled &&
+      securityConfig.pinHashBase64 &&
+      securityConfig.pinSaltBase64
+  );
+  const hasAnyLock = isSecurityLockEnabled(securityConfig);
 
   const handleSavePin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -83,7 +94,9 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
       });
       setPinInput('');
       setPinConfirm('');
-      setStatusMessage(`PIN ${pinInput.length} angka berhasil disimpan dan diaktifkan.`);
+      setStatusMessage(
+        `PIN ${pinInput.length} angka berhasil disimpan dan diaktifkan. Tekan "Uji Kunci Layar" untuk mencoba membuka kunci sekarang.`
+      );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Gagal menyimpan PIN keamanan.');
     }
@@ -103,6 +116,26 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
       setStatusMessage('Kunci PIN angka telah dimatikan.');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Gagal menonaktifkan kunci PIN.');
+    }
+  };
+
+  const handleAutoLockChange = async (minutes: number) => {
+    setStatusMessage(null);
+    setErrorMessage(null);
+    try {
+      await onUpdateSecurityConfig({
+        ...securityConfig,
+        autoLockMinutes: minutes,
+      });
+      setStatusMessage(
+        minutes > 0
+          ? `Kunci otomatis diatur setelah ${minutes} menit tanpa aktivitas.`
+          : 'Kunci otomatis saat idle dimatikan (mengunci saat aplikasi dibuka atau tekan Kunci).'
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Gagal memperbarui waktu kunci otomatis.'
+      );
     }
   };
 
@@ -126,6 +159,7 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
       }
       return;
     }
+    setIsUpdatingBio(true);
     try {
       const credentialId = await registerBiometricCredential(userLabel);
       await onUpdateSecurityConfig({
@@ -133,13 +167,15 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
         biometricEnabled: true,
         biometricCredentialId: credentialId,
       });
-      setStatusMessage('Sidik jari / pengenalan wajah berhasil diaktifkan di HP ini.');
+      setStatusMessage('Sidik jari / pengenalan wajah berhasil diaktifkan di perangkat ini.');
     } catch (err) {
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : 'Gagal mengaktifkan sidik jari / wajah. Pastikan kunci layar HP sudah aktif.'
+          : 'Gagal mengaktifkan sidik jari / wajah. Pastikan kunci layar HP sudah aktif atau gunakan PIN 4 angka.'
       );
+    } finally {
+      setIsUpdatingBio(false);
     }
   };
 
@@ -176,20 +212,29 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* PIN & Biometric Access Card */}
         <section className="lg:col-span-6 bg-white border border-[#E2E6DF] rounded-2xl p-6 space-y-5">
-          <div className="flex items-start justify-between gap-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-lg font-bold text-[#11221B]">
-                Kunci Layar Cepat (PIN 4 Angka & Sidik Jari)
+                Kunci Layar Cepat (PIN 4 Angka &amp; Sidik Jari)
               </h2>
               <p className="text-sm text-slate-700 mt-1">
                 Buat PIN 4 angka yang mudah diingat untuk menjaga catatan keuangan Anda tetap rahasia.
               </p>
+              <p className="text-xs font-semibold text-[#15803D] mt-1.5">
+                {hasPinEnabled && securityConfig.biometricEnabled
+                  ? `Status: PIN ${securityConfig.pinLength ?? 4} Angka & Sidik Jari Aktif`
+                  : hasPinEnabled
+                    ? `Status: PIN ${securityConfig.pinLength ?? 4} Angka Aktif`
+                    : securityConfig.biometricEnabled
+                      ? 'Status: Sidik Jari / Wajah Aktif'
+                      : 'Status: Kunci Layar Belum Aktif'}
+              </p>
             </div>
-            {securityConfig.pinEnabled && (
+            {hasAnyLock && (
               <button
                 type="button"
                 onClick={onLockNow}
-                className="h-11 px-4 rounded-xl bg-[#11221B] text-white text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="h-11 px-4 rounded-xl bg-[#11221B] hover:bg-[#1B3329] text-white text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
               >
                 <Lock className="w-4 h-4" />
                 Kunci Sekarang
@@ -197,7 +242,11 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
             )}
           </div>
 
-          <form onSubmit={handleSavePin} className="space-y-4 pt-3 border-t border-[#E2E6DF]">
+          <form
+            onSubmit={handleSavePin}
+            noValidate
+            className="space-y-4 pt-3 border-t border-[#E2E6DF]"
+          >
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold text-[#11221B]">
                 Setel PIN Angka (disarankan 4 angka)
@@ -219,9 +268,10 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
                 </label>
                 <input
                   id="pin-new"
+                  name="sawitkas-pin-new"
                   type={showPinDigits ? 'text' : 'password'}
                   inputMode="numeric"
-                  pattern="\d{4,6}"
+                  autoComplete="one-time-code"
                   maxLength={6}
                   value={pinInput}
                   onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
@@ -235,9 +285,10 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
                 </label>
                 <input
                   id="pin-confirm"
+                  name="sawitkas-pin-confirm"
                   type={showPinDigits ? 'text' : 'password'}
                   inputMode="numeric"
-                  pattern="\d{4,6}"
+                  autoComplete="one-time-code"
                   maxLength={6}
                   value={pinConfirm}
                   onChange={(e) => setPinConfirm(e.target.value.replace(/\D/g, ''))}
@@ -250,12 +301,12 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="submit"
-                className="h-12 px-5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center gap-2"
+                className="h-12 px-5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center gap-2 transition"
               >
                 <KeyRound className="w-4 h-4" />
-                {securityConfig.pinEnabled ? 'Ganti PIN Angka' : 'Aktifkan PIN Angka'}
+                {hasPinEnabled ? 'Ganti PIN Angka' : 'Aktifkan PIN Angka'}
               </button>
-              {securityConfig.pinEnabled && (
+              {hasPinEnabled && (
                 <button
                   type="button"
                   onClick={handleDisablePin}
@@ -264,10 +315,42 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
                   Matikan PIN
                 </button>
               )}
+              {hasAnyLock && (
+                <button
+                  type="button"
+                  onClick={onLockNow}
+                  className="h-12 px-4 rounded-xl border border-[#E2E6DF] bg-[#F7F8F5] hover:bg-slate-100 text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5"
+                >
+                  <Lock className="w-4 h-4 text-[#15803D]" />
+                  Uji Kunci Layar
+                </button>
+              )}
             </div>
           </form>
 
-          <div className="pt-4 border-t border-[#E2E6DF] flex items-center justify-between gap-4">
+          {hasAnyLock && (
+            <div className="pt-3 border-t border-[#E2E6DF] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <label
+                htmlFor="auto-lock-minutes"
+                className="text-sm font-semibold text-[#11221B]"
+              >
+                Kunci Otomatis Jika Tidak Dipakai
+              </label>
+              <select
+                id="auto-lock-minutes"
+                value={String(securityConfig.autoLockMinutes ?? 5)}
+                onChange={(e) => handleAutoLockChange(Number(e.target.value))}
+                className="h-10 px-3 rounded-xl border border-[#E2E6DF] bg-white text-sm font-semibold text-[#11221B]"
+              >
+                <option value="1">Setelah 1 menit</option>
+                <option value="5">Setelah 5 menit</option>
+                <option value="15">Setelah 15 menit</option>
+                <option value="0">Hanya saat dibuka / klik Kunci</option>
+              </select>
+            </div>
+          )}
+
+          <div className="pt-4 border-t border-[#E2E6DF] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <Fingerprint className="w-6 h-6 text-[#15803D] mt-0.5 shrink-0" />
               <div>
@@ -275,23 +358,29 @@ export const SecurityAndRoadmapView: React.FC<SecurityAndRoadmapViewProps> = ({
                   Masuk Pakai Sidik Jari / Wajah
                 </p>
                 <p className="text-sm text-slate-700 mt-0.5">
-                  {biometricAvailable
-                    ? 'HP/laptop Anda mendukung sidik jari atau pengenalan wajah.'
-                    : 'Perangkat ini belum mengaktifkan sidik jari / kunci wajah.'}
+                  {inEmbeddedFrame
+                    ? 'Saat dibuka di jendela pratinjau, browser membatasi sensor sidik jari. Buka di tab browser utama / aplikasi terpasang HP untuk mengaktifkan.'
+                    : biometricAvailable
+                      ? 'HP/laptop Anda mendukung sidik jari atau pengenalan wajah.'
+                      : 'Sensor sidik jari / wajah belum terdeteksi otomatis. Anda tetap bisa menekan Aktifkan untuk mencoba atau pakai PIN 4 angka.'}
                 </p>
               </div>
             </div>
             <button
               type="button"
               onClick={handleToggleBiometric}
-              disabled={!biometricAvailable && !securityConfig.biometricEnabled}
-              className={`h-11 px-4 rounded-xl text-sm font-semibold whitespace-nowrap shrink-0 transition ${
+              disabled={isUpdatingBio}
+              className={`h-11 px-4 rounded-xl text-sm font-semibold whitespace-nowrap shrink-0 transition self-start sm:self-auto ${
                 securityConfig.biometricEnabled
                   ? 'bg-emerald-50 text-[#15803D] border border-emerald-200'
-                  : 'bg-[#11221B] text-white disabled:opacity-40'
+                  : 'bg-[#11221B] hover:bg-[#1B3329] text-white disabled:opacity-50'
               }`}
             >
-              {securityConfig.biometricEnabled ? 'Aktif (Matikan)' : 'Aktifkan'}
+              {isUpdatingBio
+                ? 'Memeriksa...'
+                : securityConfig.biometricEnabled
+                  ? 'Aktif (Matikan)'
+                  : 'Aktifkan'}
             </button>
           </div>
 

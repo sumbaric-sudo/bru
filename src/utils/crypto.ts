@@ -1,4 +1,4 @@
-import type { EncryptedPayload } from '../types/plantation';
+import type { EncryptedPayload, SecurityLockConfig } from '../types/plantation';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -219,6 +219,43 @@ export async function verifyNumericPin(
   return diff === 0;
 }
 
+export function isSecurityLockEnabled(config: SecurityLockConfig): boolean {
+  const hasPin = Boolean(config.pinEnabled && config.pinHashBase64 && config.pinSaltBase64);
+  const hasBio = Boolean(config.biometricEnabled && config.biometricCredentialId);
+  return hasPin || hasBio;
+}
+
+export function isInEmbeddedFrame(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export function mapBiometricErrorMessage(err: unknown, inEmbeddedFrame = false): string {
+  const name = (err as { name?: string })?.name ?? '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+
+  if (
+    inEmbeddedFrame ||
+    name === 'SecurityError' ||
+    /permissions policy|not allowed in this document|publickey-credentials/i.test(msg)
+  ) {
+    return 'Sidik jari/wajah tidak dapat dijalankan di dalam jendela pratinjau. Buka langsung alamat aplikasi di tab browser utama atau instal ke layar utama HP, lalu aktifkan kembali.';
+  }
+  if (name === 'NotAllowedError') {
+    return 'Verifikasi sidik jari/wajah dibatalkan atau waktu habis. Pastikan kunci layar/sidik jari di HP sudah aktif, atau gunakan PIN 4 angka.';
+  }
+  if (name === 'NotSupportedError' || name === 'InvalidStateError') {
+    return 'Perangkat atau browser ini belum mendukung pengaktifan sidik jari/wajah secara langsung. Gunakan PIN 4 angka sebagai gantinya.';
+  }
+  return msg && !/^[A-Za-z0-9\s:.,_-]+$/.test(msg)
+    ? msg
+    : 'Sidik jari/wajah belum dapat diaktifkan di browser ini. Gunakan PIN 4 angka atau buka di browser utama HP.';
+}
+
 export async function isBiometricSupported(): Promise<boolean> {
   if (typeof window === 'undefined' || !window.PublicKeyCredential) return false;
   try {
@@ -228,58 +265,91 @@ export async function isBiometricSupported(): Promise<boolean> {
   }
 }
 
+function getValidWebAuthnRpId(): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const host = window.location.hostname;
+  if (!host || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return undefined;
+  }
+  return host;
+}
+
 export async function registerBiometricCredential(userLabel: string): Promise<string> {
-  if (typeof window === 'undefined' || !window.PublicKeyCredential) {
-    throw new Error('Perangkat ini belum mendukung autentikasi biometrik WebAuthn.');
+  if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials?.create) {
+    throw new Error('Browser ini belum mendukung kunci sidik jari / pengenalan wajah.');
+  }
+  const inFrame = isInEmbeddedFrame();
+  if (inFrame) {
+    throw new Error(mapBiometricErrorMessage(new Error('Permissions Policy embedded frame'), true));
+  }
+  const available = await isBiometricSupported();
+  if (!available) {
+    throw new Error(
+      'Perangkat atau browser ini belum mendeteksi sensor sidik jari / wajah yang aktif. Pastikan kunci layar & sidik jari di HP sudah aktif, atau gunakan PIN 4 angka.'
+    );
   }
   const challenge = getRandomBytes(32);
   const userId = getRandomBytes(16);
-  const credential = (await navigator.credentials.create({
-    publicKey: {
-      challenge: toArrayBuffer(challenge),
-      rp: { name: 'SawitKas Koperasi' },
-      user: {
-        id: toArrayBuffer(userId),
-        name: userLabel,
-        displayName: userLabel,
+  const rpId = getValidWebAuthnRpId();
+  try {
+    const credential = (await navigator.credentials.create({
+      publicKey: {
+        challenge: toArrayBuffer(challenge),
+        rp: {
+          name: 'SawitKas Koperasi',
+          ...(rpId ? { id: rpId } : {}),
+        },
+        user: {
+          id: toArrayBuffer(userId),
+          name: userLabel,
+          displayName: userLabel,
+        },
+        pubKeyCredParams: [
+          { alg: -7, type: 'public-key' },
+          { alg: -257, type: 'public-key' },
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          residentKey: 'preferred',
+          userVerification: 'preferred',
+        },
+        timeout: 60000,
       },
-      pubKeyCredParams: [
-        { alg: -7, type: 'public-key' },
-        { alg: -257, type: 'public-key' },
-      ],
-      authenticatorSelection: {
-        authenticatorAttachment: 'platform',
-        userVerification: 'required',
-      },
-      timeout: 60000,
-    },
-  })) as PublicKeyCredential | null;
+    })) as PublicKeyCredential | null;
 
-  if (!credential) {
-    throw new Error('Pendaftaran biometrik dibatalkan.');
+    if (!credential) {
+      throw new Error('Pendaftaran sidik jari / wajah dibatalkan.');
+    }
+    return bytesToBase64(new Uint8Array(credential.rawId));
+  } catch (err) {
+    throw new Error(mapBiometricErrorMessage(err, isInEmbeddedFrame()));
   }
-  return bytesToBase64(new Uint8Array(credential.rawId));
 }
 
 export async function verifyBiometricCredential(credentialIdBase64: string): Promise<boolean> {
-  if (typeof window === 'undefined' || !window.PublicKeyCredential) {
+  if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials?.get) {
     return false;
   }
   const challenge = getRandomBytes(32);
   const credId = base64ToBytes(credentialIdBase64);
-  const assertion = await navigator.credentials.get({
-    publicKey: {
-      challenge: toArrayBuffer(challenge),
-      allowCredentials: [
-        {
-          id: toArrayBuffer(credId),
-          type: 'public-key',
-          transports: ['internal'],
-        },
-      ],
-      userVerification: 'required',
-      timeout: 60000,
-    },
-  });
-  return !!assertion;
+  const rpId = getValidWebAuthnRpId();
+  try {
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: toArrayBuffer(challenge),
+        ...(rpId ? { rpId } : {}),
+        allowCredentials: [
+          {
+            id: toArrayBuffer(credId),
+            type: 'public-key',
+          },
+        ],
+        userVerification: 'preferred',
+        timeout: 60000,
+      },
+    });
+    return !!assertion;
+  } catch (err) {
+    throw new Error(mapBiometricErrorMessage(err, isInEmbeddedFrame()));
+  }
 }

@@ -393,6 +393,18 @@ export function validateTransactionInput(
       ? 'Nama PKS / Pengepul / RAM wajib diisi.'
       : 'Nama toko tani / mandor / penerima wajib diisi.';
   }
+  if (payload.counterparty.trim().length > 120) {
+    return 'Nama mitra / penerima maksimal 120 karakter.';
+  }
+  if (payload.blockName.trim().length > 100) {
+    return 'Nama blok kebun maksimal 100 karakter.';
+  }
+  if (payload.productName && payload.productName.trim().length > 120) {
+    return 'Nama produk / barang maksimal 120 karakter.';
+  }
+  if (payload.itemQuantity && payload.itemQuantity.length > 240) {
+    return 'Keterangan jumlah barang / kegiatan maksimal 240 karakter.';
+  }
   if (payload.notes && payload.notes.length > 400) {
     return 'Catatan maksimal 400 karakter.';
   }
@@ -408,6 +420,7 @@ export function checkTransactionSanityWarnings(
     const weight = Number(payload.tbsWeightKg) || 0;
     const price = Number(payload.pricePerKg) || 0;
     const deduction = Number(payload.deductionPct) || 0;
+    const transport = Number(payload.transportDeduction) || 0;
 
     if (weight > 100000) {
       warnings.push(
@@ -427,6 +440,19 @@ export function checkTransactionSanityWarnings(
       warnings.push(
         `Potongan sortasi ${deduction}% lebih dari seperempat hasil panen. Mohon cek kembali struk timbang.`
       );
+    }
+    if (weight > 0 && price > 0 && transport > 0) {
+      const calc = calculateHarvestNet({
+        tbsWeightKg: weight,
+        pricePerKg: price,
+        deductionPct: deduction,
+        transportDeduction: transport,
+      });
+      if (calc.netAmount === 0) {
+        warnings.push(
+          'Potongan ongkos angkut sama atau melebihi hasil jual TBS sehingga hasil bersih menjadi Rp 0. Mohon periksa kembali angka potongan.'
+        );
+      }
     }
   } else {
     const amount = Number(payload.netAmount) || 0;
@@ -481,6 +507,7 @@ export function buildMonthlyReportCsv(
       'Nominal Bersih (Rp)',
       'Mitra/Penerima',
       'Status Sinkronisasi',
+      'Produk / Barang',
       'Catatan',
     ].join(';'),
   ];
@@ -502,6 +529,7 @@ export function buildMonthlyReportCsv(
         escapeCsvField(
           t.syncState === 'synced' ? 'Tersinkronisasi (Terenkripsi)' : 'Menunggu Sinkronisasi Offline'
         ),
+        escapeCsvField(p.productName || ''),
         escapeCsvField(p.notes || ''),
       ].join(';');
     });
@@ -588,4 +616,66 @@ export function paginateItems<T>(
     endIndex: end,
   };
 }
+
+export function sumMemberBlockHectares(
+  blocks: Array<{ memberId: string; payload: { hectares: number } }>,
+  memberId: string,
+  fallbackTotal = 0
+): number {
+  const own = blocks.filter((b) => b.memberId === memberId);
+  if (own.length === 0) return fallbackTotal;
+  const total = own.reduce((sum, b) => sum + (Number(b.payload.hectares) || 0), 0);
+  return Math.round(total * 100) / 100;
+}
+
+export function findStaleSyncedBlockIds(params: {
+  localBlocks: Array<{ blockId: string; memberId: string }>;
+  cloudBlockIds: Set<string>;
+  pendingBlockIds: Set<string>;
+  viewerUid: string;
+  viewerRole: UserRole;
+  demoUidSet: Set<string>;
+}): string[] {
+  const {
+    localBlocks,
+    cloudBlockIds,
+    pendingBlockIds,
+    viewerUid,
+    viewerRole,
+    demoUidSet,
+  } = params;
+  const staleIds: string[] = [];
+  for (const blk of localBlocks) {
+    const inScope = viewerRole === 'pengurus' || blk.memberId === viewerUid;
+    if (
+      inScope &&
+      !demoUidSet.has(blk.memberId) &&
+      !pendingBlockIds.has(blk.blockId) &&
+      !cloudBlockIds.has(blk.blockId)
+    ) {
+      staleIds.push(blk.blockId);
+    }
+  }
+  return staleIds;
+}
+
+export function filterTransactionsByBlock(
+  transactions: DecryptedTransaction[],
+  blockIdFilter: string,
+  blocks: HarvestBlock[]
+): DecryptedTransaction[] {
+  if (!blockIdFilter || blockIdFilter === 'all') {
+    return transactions;
+  }
+  const targetBlock = blocks.find((b) => b.blockId === blockIdFilter);
+  const targetName = targetBlock?.payload.name.trim().toLowerCase() ?? '';
+  return transactions.filter((t) => {
+    if (t.payload.blockId === blockIdFilter) return true;
+    if (!t.payload.blockId && targetName && t.payload.blockName.trim().toLowerCase() === targetName) {
+      return true;
+    }
+    return false;
+  });
+}
+
 

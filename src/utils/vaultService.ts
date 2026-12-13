@@ -4,6 +4,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -17,6 +18,10 @@ import {
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
   ApprovalStatus,
+  CommitteeRole,
+  CoopAssetCategory,
+  CoopAssetCondition,
+  CoopAssetItem,
   CoopMemberSummary,
   DecryptedTransaction,
   EncryptedPayload,
@@ -34,12 +39,16 @@ import {
   wrapMemberDek,
 } from './crypto';
 import {
+  deleteEncryptedBlock,
   deleteEncryptedTransaction,
   loadAllEncryptedTransactions,
   loadAllStoredBlocks,
   loadKeyVaultEntries,
   loadMeta,
+  loadSavedCoopAssets,
   loadSavedMembers,
+  purgeMemberLocalVaultData,
+  saveCoopAssetsList,
   saveEncryptedBlock,
   saveEncryptedTransaction,
   saveKeyVaultEntry,
@@ -47,7 +56,32 @@ import {
   saveMeta,
   type StoredEncryptedTxRecord,
 } from './offlineDb';
-import { DEFAULT_COOP_ID, DEMO_MEMBERS, ensureEncryptedSeedVault } from './seedData';
+import {
+  validateFarmerIdentityStep,
+  validateFarmerRegistrationInput,
+  validateHarvestBlockInput,
+} from './authValidation';
+import { findStaleSyncedBlockIds } from './calculations';
+import {
+  COMMITTEE_ROLES,
+  canAccessCoopAssets,
+  validateCoopAssetInput,
+  validateMemberDuesUpdate,
+  type CoopAssetFormInput,
+  type MemberDuesUpdateInput,
+} from './coopAssets';
+import {
+  getLocalTodayIso,
+  validateBlockScheduleInput,
+  type BlockScheduleUpdateInput,
+} from './schedules';
+import {
+  DEFAULT_COOP_ASSETS,
+  DEFAULT_COOP_ID,
+  DEFAULT_MONTHLY_DUES_IDR,
+  DEMO_MEMBERS,
+  ensureEncryptedSeedVault,
+} from './seedData';
 
 const dekMemoryCache = new Map<string, CryptoKey>();
 const PENDING_DELETED_KEY = 'pending_deleted_tx_ids';
@@ -138,12 +172,37 @@ function mapUserDocToSummary(d: Record<string, unknown>): CoopMemberSummary {
     rawStatus === 'pending' || rawStatus === 'rejected' || rawStatus === 'approved'
       ? rawStatus
       : 'approved';
+  const role = d.role === 'pengurus' ? 'pengurus' : 'anggota';
+  const rawCommittee = d.committeeRole;
+  const committeeRole: CommitteeRole =
+    typeof rawCommittee === 'string' && COMMITTEE_ROLES.includes(rawCommittee as CommitteeRole)
+      ? (rawCommittee as CommitteeRole)
+      : role === 'pengurus'
+        ? 'Ketua'
+        : 'Anggota';
+
   return {
     uid: String(d.uid ?? ''),
     displayName: String(d.displayName ?? ''),
     memberCode: String(d.memberCode ?? ''),
     cooperativeId: String(d.cooperativeId ?? DEFAULT_COOP_ID),
-    role: d.role === 'pengurus' ? 'pengurus' : 'anggota',
+    role,
+    committeeRole,
+    monthlyDuesAmount:
+      typeof d.monthlyDuesAmount === 'number'
+        ? d.monthlyDuesAmount
+        : DEFAULT_MONTHLY_DUES_IDR,
+    unpaidDuesMonths:
+      typeof d.unpaidDuesMonths === 'number' ? Math.max(0, Math.round(d.unpaidDuesMonths)) : 0,
+    lastDuesPaidMonth:
+      typeof d.lastDuesPaidMonth === 'string' && d.lastDuesPaidMonth
+        ? d.lastDuesPaidMonth
+        : undefined,
+    accessFrozen: d.accessFrozen === true,
+    frozenReason:
+      typeof d.frozenReason === 'string' && d.frozenReason ? d.frozenReason : undefined,
+    frozenAtIso:
+      typeof d.frozenAtIso === 'string' && d.frozenAtIso ? d.frozenAtIso : undefined,
     totalHectares: typeof d.totalHectares === 'number' ? d.totalHectares : 0,
     approvalStatus,
     requestedAtIso: typeof d.requestedAtIso === 'string' ? d.requestedAtIso : undefined,
@@ -239,6 +298,53 @@ async function isAuthorizedCloudManager(uid: string, email: string | null): Prom
   }
 }
 
+async function enrichProfileWithPrivateInfo(
+  uid: string,
+  profile: CoopMemberSummary
+): Promise<CoopMemberSummary> {
+  const enriched = { ...profile };
+  try {
+    const pvtSnap = await getDoc(doc(db, 'users', uid, 'private', 'info'));
+    if (pvtSnap.exists()) {
+      const pvt = pvtSnap.data();
+      if (typeof pvt.village === 'string' && pvt.village) {
+        enriched.village = pvt.village;
+      }
+      if (typeof pvt.phone === 'string' && pvt.phone) {
+        enriched.phone = pvt.phone;
+      }
+    }
+  } catch {
+    // Optional private PII enrichment
+  }
+  return enriched;
+}
+
+/**
+ * Reads the signed-in user's Firestore approval status directly from the server
+ * (bypassing stale local IndexedDB cache) so live approvals or rejections sync immediately.
+ */
+export async function fetchCloudUserProfileFresh(
+  uid: string
+): Promise<CoopMemberSummary | null> {
+  const userPath = `users/${uid}`;
+  const userRef = doc(db, 'users', uid);
+  let snap;
+  try {
+    snap = await getDocFromServer(userRef);
+  } catch (err) {
+    if (isFirestorePermissionError(err)) {
+      handleFirestoreError(err, OperationType.GET, userPath);
+    }
+    snap = await getDoc(userRef);
+  }
+  if (!snap.exists()) {
+    return null;
+  }
+  const summary = mapUserDocToSummary(snap.data() as Record<string, unknown>);
+  return enrichProfileWithPrivateInfo(uid, summary);
+}
+
 /**
  * Fetches the signed-in user's Firestore profile.
  * - For Admin/Owner/Pengurus (`isAuthorizedCloudManager`), auto-provisions the profile on first sign-in.
@@ -252,7 +358,16 @@ export async function ensureCloudUserProfile(
   const userPath = `users/${uid}`;
   let existingProfile: CoopMemberSummary | null = null;
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
+    const userRef = doc(db, 'users', uid);
+    let snap;
+    try {
+      snap = await getDocFromServer(userRef);
+    } catch (serverErr) {
+      if (isFirestorePermissionError(serverErr)) {
+        throw serverErr;
+      }
+      snap = await getDoc(userRef);
+    }
     if (snap.exists()) {
       existingProfile = mapUserDocToSummary(snap.data() as Record<string, unknown>);
     }
@@ -263,10 +378,11 @@ export async function ensureCloudUserProfile(
   const isManager = await isAuthorizedCloudManager(uid, email);
 
   if (existingProfile) {
-    if (isManager && existingProfile.role !== 'pengurus') {
-      return { ...existingProfile, role: 'pengurus', approvalStatus: 'approved' };
+    const enriched = await enrichProfileWithPrivateInfo(uid, existingProfile);
+    if (isManager && enriched.role !== 'pengurus') {
+      return { ...enriched, role: 'pengurus', approvalStatus: 'approved' };
     }
-    return existingProfile;
+    return enriched;
   }
 
   // Regular farmers fill out the 2-step plantation registration form before creating their profile
@@ -283,6 +399,10 @@ export async function ensureCloudUserProfile(
     memberCode: `PGR-${shortSuffix}`,
     cooperativeId: DEFAULT_COOP_ID,
     role: 'pengurus',
+    committeeRole: 'Ketua',
+    monthlyDuesAmount: DEFAULT_MONTHLY_DUES_IDR,
+    unpaidDuesMonths: 0,
+    accessFrozen: false,
     totalHectares: 4.0,
     approvalStatus: 'approved',
     approvedAtIso: nowIso,
@@ -347,6 +467,10 @@ export async function registerCloudFarmerAccount(params: {
   input: FarmerRegistrationInput;
 }): Promise<CoopMemberSummary> {
   const { uid, email, input } = params;
+  const validationErr = validateFarmerRegistrationInput(input);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
   const userPath = `users/${uid}`;
   const shortSuffix = uid.slice(0, 4).toUpperCase().replace(/[^A-Z0-9]/g, 'X') || 'FARM';
   const nowIso = new Date().toISOString();
@@ -370,7 +494,7 @@ export async function registerCloudFarmerAccount(params: {
     if (existingMember.approvalStatus === 'approved' || existingMember.approvalStatus === 'pending') {
       return existingMember;
     }
-    // Resubmit rejected registration
+    // Resubmit rejected registration (updating both identity and plantation block payload)
     try {
       await updateDoc(doc(db, 'users', uid), {
         displayName: safeName,
@@ -393,6 +517,52 @@ export async function registerCloudFarmerAccount(params: {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, userPath);
     }
+
+    const dek = await getOrCreateMemberDek(uid, DEFAULT_COOP_ID, true);
+    const resubmittedBlockPayload: HarvestBlockPayload = {
+      name: input.blockName.trim(),
+      hectares: totalHectares,
+      plantingYear: Number(input.plantingYear),
+      palmCount: Math.round(Number(input.palmCount)),
+      soilType: input.soilType,
+      variety: input.variety,
+    };
+    const encryptedResubmittedBlock = await encryptPayload(resubmittedBlockPayload, dek, 1);
+
+    let targetBlockId = `blk-${uid.slice(0, 12)}-1`;
+    try {
+      const blkSnap = await getDocs(
+        query(collection(db, 'harvestBlocks'), where('memberId', '==', uid), limit(1))
+      );
+      if (!blkSnap.empty) {
+        const firstDoc = blkSnap.docs[0];
+        targetBlockId = firstDoc.id;
+        await updateDoc(firstDoc.ref, {
+          encryptedPayload: encryptedResubmittedBlock,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(doc(db, 'harvestBlocks', targetBlockId), {
+          blockId: targetBlockId,
+          memberId: uid,
+          cooperativeId: DEFAULT_COOP_ID,
+          encryptedPayload: encryptedResubmittedBlock,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `harvestBlocks/${targetBlockId}`);
+    }
+
+    await saveEncryptedBlock({
+      blockId: targetBlockId,
+      memberId: uid,
+      cooperativeId: DEFAULT_COOP_ID,
+      encryptedPayload: encryptedResubmittedBlock,
+      updatedAtIso: nowIso,
+    });
+
     return {
       ...existingMember,
       displayName: safeName,
@@ -410,6 +580,10 @@ export async function registerCloudFarmerAccount(params: {
     memberCode: `KSM-${shortSuffix}`,
     cooperativeId: DEFAULT_COOP_ID,
     role: 'anggota',
+    committeeRole: 'Anggota',
+    monthlyDuesAmount: DEFAULT_MONTHLY_DUES_IDR,
+    unpaidDuesMonths: 0,
+    accessFrozen: false,
     totalHectares,
     approvalStatus: 'pending',
     requestedAtIso: nowIso,
@@ -519,6 +693,7 @@ export function subscribeCloudUserApproval(
     doc(db, 'users', uid),
     (snap) => {
       if (!snap.exists()) {
+        if (snap.metadata.fromCache) return;
         onUpdate(null);
         return;
       }
@@ -539,7 +714,7 @@ export function subscribeCloudUserApproval(
 }
 
 export function subscribeAdminPendingMembers(
-  onPendingChange: (pendingCount: number) => void,
+  onPendingChange: (pendingCount: number, signatureKey: string) => void,
   onError?: (error: Error) => void
 ): Unsubscribe {
   const q = query(
@@ -550,7 +725,11 @@ export function subscribeAdminPendingMembers(
   return onSnapshot(
     q,
     (snap) => {
-      onPendingChange(snap.size);
+      const signatureKey = snap.docs
+        .map((d) => `${d.id}:${String(d.data()?.requestedAtIso ?? '')}`)
+        .sort()
+        .join('|');
+      onPendingChange(snap.size, signatureKey);
     },
     (error) => {
       if (isFirestorePermissionError(error)) {
@@ -617,6 +796,119 @@ export async function rejectCoopMember(
   }
 }
 
+async function deleteFirestoreDocsByMember(
+  collectionName: 'transactions' | 'harvestBlocks',
+  memberId: string
+): Promise<void> {
+  while (true) {
+    const snap = await getDocs(
+      query(collection(db, collectionName), where('memberId', '==', memberId), limit(100))
+    );
+    if (snap.empty) break;
+    for (const docSnap of snap.docs) {
+      await deleteDoc(docSnap.ref);
+    }
+    if (snap.size < 100) break;
+  }
+}
+
+export async function deleteCoopMember(params: {
+  uid: string;
+  actorUid: string;
+  isCloudUser: boolean;
+}): Promise<void> {
+  const { uid, actorUid, isCloudUser } = params;
+  if (!uid) {
+    throw new Error('ID anggota tidak valid.');
+  }
+  if (uid === actorUid) {
+    throw new Error('Akun Admin yang sedang aktif tidak dapat dihapus.');
+  }
+
+  if (isCloudUser) {
+    const userPath = `users/${uid}`;
+    let targetRole: string | null = null;
+    try {
+      const userSnap = await getDoc(doc(db, 'users', uid));
+      if (userSnap.exists()) {
+        targetRole = String(userSnap.data()?.role ?? 'anggota');
+      }
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.GET, userPath);
+      }
+      throw error;
+    }
+
+    if (targetRole === 'pengurus') {
+      throw new Error('Akun Pengurus / Admin tidak dapat dihapus melalui daftar anggota.');
+    }
+
+    try {
+      await deleteFirestoreDocsByMember('transactions', uid);
+      await deleteFirestoreDocsByMember('harvestBlocks', uid);
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, `transactions/member/${uid}`);
+      }
+      throw error;
+    }
+
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'private', 'info'));
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, `users/${uid}/private/info`);
+      }
+    }
+
+    try {
+      await deleteDoc(doc(db, 'coopTreasurers', uid));
+    } catch {
+      // Ignore if absent
+    }
+
+    try {
+      await deleteDoc(doc(db, 'keyVaults', uid));
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, `keyVaults/${uid}`);
+      }
+    }
+
+    try {
+      await deleteDoc(doc(db, 'users', uid));
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, userPath);
+      }
+      throw error;
+    }
+  }
+
+  // Also clear any pending offline deletes/blocks queued locally for this member
+  const pendingDeletes = await loadPendingDeletes();
+  const filteredDeletes = pendingDeletes.filter((d) => d.memberId !== uid);
+  if (filteredDeletes.length !== pendingDeletes.length) {
+    await savePendingDeletes(filteredDeletes);
+  }
+
+  const allLocalBlocks = await loadAllStoredBlocks();
+  const deletedBlockIds = new Set(
+    allLocalBlocks.filter((b) => b.memberId === uid).map((b) => b.blockId)
+  );
+  if (deletedBlockIds.size > 0) {
+    const pendingBlocks = await loadPendingBlockIds();
+    const filteredBlocks = pendingBlocks.filter((id) => !deletedBlockIds.has(id));
+    if (filteredBlocks.length !== pendingBlocks.length) {
+      await savePendingBlockIds(filteredBlocks);
+    }
+  }
+
+  dekMemoryCache.delete(uid);
+  await purgeMemberLocalVaultData(uid, isCloudUser);
+}
+
 export async function loadVaultData(
   activeUser: CoopMemberSummary,
   isCloudUser: boolean,
@@ -630,9 +922,20 @@ export async function loadVaultData(
     await ensureEncryptedSeedVault();
   }
 
-  let members = isCloudUser ? [activeUser] : await loadSavedMembers();
-  if (!isCloudUser && members.length === 0) {
-    members = DEMO_MEMBERS;
+  const hasCoopDirectoryAccess = canAccessCoopAssets(activeUser);
+  let members: CoopMemberSummary[];
+  if (isCloudUser) {
+    if (!hasCoopDirectoryAccess) {
+      members = [activeUser];
+    } else {
+      const cachedCloud = (await loadSavedMembers(true)).filter(
+        (m) => !DEMO_UID_SET.has(m.uid)
+      );
+      members = cachedCloud.length > 0 ? cachedCloud : [activeUser];
+    }
+  } else {
+    const localSaved = await loadSavedMembers(false);
+    members = localSaved.length > 0 ? localSaved : DEMO_MEMBERS;
   }
 
   // Protect unsynced local edits and pending offline deletes from being clobbered by remote pulls
@@ -642,30 +945,36 @@ export async function loadVaultData(
   );
   const pendingDeletes = await loadPendingDeletes();
   const pendingDeleteIds = new Set(pendingDeletes.map((d) => d.txId));
+  const existingLocalBlocks = await loadAllStoredBlocks();
+  const pendingBlockIdSet = new Set(await loadPendingBlockIds());
 
   // If online and authenticated with Firebase, pull authorized cloud records
   if (isCloudUser && isOnline) {
-    if (activeUser.role === 'pengurus') {
+    if (hasCoopDirectoryAccess) {
       try {
         const usrSnap = await getDocs(query(collection(db, 'users'), limit(100)));
-        const cloudMembers: CoopMemberSummary[] = [];
-        for (const docSnap of usrSnap.docs) {
-          const summary = mapUserDocToSummary(docSnap.data() as Record<string, unknown>);
-          // Enrich with private village/phone info when authorized as Pengurus
-          try {
-            const pvtSnap = await getDoc(doc(db, 'users', summary.uid, 'private', 'info'));
-            if (pvtSnap.exists()) {
-              const pvt = pvtSnap.data();
-              if (typeof pvt.village === 'string' && pvt.village) summary.village = pvt.village;
-              if (typeof pvt.phone === 'string' && pvt.phone) summary.phone = pvt.phone;
+        const cloudMembers: CoopMemberSummary[] = await Promise.all(
+          usrSnap.docs.map(async (docSnap) => {
+            const summary = mapUserDocToSummary(docSnap.data() as Record<string, unknown>);
+            if (activeUser.role === 'pengurus' || summary.uid === activeUser.uid) {
+              try {
+                const pvtSnap = await getDoc(doc(db, 'users', summary.uid, 'private', 'info'));
+                if (pvtSnap.exists()) {
+                  const pvt = pvtSnap.data();
+                  if (typeof pvt.village === 'string' && pvt.village) summary.village = pvt.village;
+                  if (typeof pvt.phone === 'string' && pvt.phone) summary.phone = pvt.phone;
+                }
+              } catch {
+                // Optional PII enrichment
+              }
             }
-          } catch {
-            // Optional PII enrichment
-          }
-          cloudMembers.push(summary);
-        }
-        if (cloudMembers.length > 0) {
-          members = cloudMembers;
+            return summary;
+          })
+        );
+        const cleanCloudMembers = cloudMembers.filter((m) => !DEMO_UID_SET.has(m.uid));
+        if (cleanCloudMembers.length > 0) {
+          members = cleanCloudMembers;
+          await saveMembersList(cleanCloudMembers, true);
         }
       } catch (error) {
         if (isFirestorePermissionError(error)) {
@@ -699,6 +1008,11 @@ export async function loadVaultData(
           updatedMs && (!createdMs || Math.abs(updatedMs - createdMs) > 1500)
             ? new Date(updatedMs).toISOString()
             : undefined;
+        const resolvedUpdatedIso =
+          cloudUpdatedIso &&
+          (!existingLocal?.updatedAtIso || cloudUpdatedIso > existingLocal.updatedAtIso)
+            ? cloudUpdatedIso
+            : existingLocal?.updatedAtIso;
         await saveEncryptedTransaction({
           txId: d.txId,
           memberId: d.memberId,
@@ -708,8 +1022,8 @@ export async function loadVaultData(
           txType: d.txType,
           monthKey: d.monthKey,
           clientCreatedIso: d.clientCreatedIso,
-          updatedAtIso: existingLocal?.updatedAtIso ?? cloudUpdatedIso,
-          editCount: existingLocal?.editCount ?? (cloudUpdatedIso ? 1 : undefined),
+          updatedAtIso: resolvedUpdatedIso,
+          editCount: existingLocal?.editCount ?? (resolvedUpdatedIso ? 1 : undefined),
           syncSource: d.syncSource,
           syncState: 'synced',
           encryptedPayload: d.encryptedPayload as EncryptedPayload,
@@ -743,8 +1057,13 @@ export async function loadVaultData(
           ? query(collection(db, blkPath), limit(100))
           : query(collection(db, blkPath), where('memberId', '==', activeUser.uid), limit(100));
       const snap = await getDocs(blkQuery);
+      const cloudBlockIds = new Set<string>();
       for (const docSnap of snap.docs) {
         const d = docSnap.data();
+        cloudBlockIds.add(d.blockId);
+        if (pendingBlockIdSet.has(d.blockId)) {
+          continue;
+        }
         await saveEncryptedBlock({
           blockId: d.blockId,
           memberId: d.memberId,
@@ -752,6 +1071,19 @@ export async function loadVaultData(
           encryptedPayload: d.encryptedPayload as EncryptedPayload,
           updatedAtIso: d.updatedAt?.toDate?.()?.toISOString?.() ?? new Date().toISOString(),
         });
+      }
+      if (snap.docs.length < 100) {
+        const staleBlockIds = findStaleSyncedBlockIds({
+          localBlocks: existingLocalBlocks,
+          cloudBlockIds,
+          pendingBlockIds: pendingBlockIdSet,
+          viewerUid: activeUser.uid,
+          viewerRole: activeUser.role,
+          demoUidSet: DEMO_UID_SET,
+        });
+        for (const staleId of staleBlockIds) {
+          await deleteEncryptedBlock(staleId);
+        }
       }
     } catch (error) {
       if (isFirestorePermissionError(error)) {
@@ -813,7 +1145,7 @@ export async function loadVaultData(
   return {
     transactions: decryptedTxs,
     blocks: decryptedBlocks,
-    members: activeUser.role === 'pengurus' ? members : [activeUser],
+    members: hasCoopDirectoryAccess ? members : [activeUser],
   };
 }
 
@@ -897,7 +1229,7 @@ async function writeFirestoreTransactionWithFallback(record: StoredEncryptedTxRe
     });
   } catch (err) {
     const code = (err as { code?: string })?.code;
-    if (code === 'not-found' || code === 'permission-denied') {
+    if (code === 'not-found') {
       await setDoc(ref, {
         txId: record.txId,
         memberId: record.memberId,
@@ -1065,20 +1397,31 @@ export async function syncPendingTransactions(
   }
 
   const remainingBlockIds: string[] = [];
+  const syncedMemberIds = new Set<string>();
   for (const blkId of pendingBlockIds) {
     const blk = allBlocks.find((b) => b.blockId === blkId);
     if (!blk) continue;
     const path = `harvestBlocks/${blk.blockId}`;
     try {
-      await setDoc(doc(db, 'harvestBlocks', blk.blockId), {
-        blockId: blk.blockId,
-        memberId: blk.memberId,
-        cooperativeId: blk.cooperativeId,
-        encryptedPayload: blk.encryptedPayload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const blkRef = doc(db, 'harvestBlocks', blk.blockId);
+      const blkSnap = await getDoc(blkRef);
+      if (blkSnap.exists()) {
+        await updateDoc(blkRef, {
+          encryptedPayload: blk.encryptedPayload,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(blkRef, {
+          blockId: blk.blockId,
+          memberId: blk.memberId,
+          cooperativeId: blk.cooperativeId,
+          encryptedPayload: blk.encryptedPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       syncedCount += 1;
+      syncedMemberIds.add(blk.memberId);
     } catch (error) {
       remainingBlockIds.push(blkId);
       failedCount += 1;
@@ -1088,6 +1431,34 @@ export async function syncPendingTransactions(
     }
   }
   await savePendingBlockIds(remainingBlockIds);
+
+  if (syncedMemberIds.size > 0) {
+    for (const memberId of syncedMemberIds) {
+      try {
+        const ownStored = allBlocks.filter((b) => b.memberId === memberId);
+        if (ownStored.length === 0) continue;
+        const dek = await getOrCreateMemberDek(
+          memberId,
+          ownStored[0].cooperativeId,
+          true
+        );
+        let sumHa = 0;
+        for (const blk of ownStored) {
+          const decoded = await decryptPayload<HarvestBlockPayload>(blk.encryptedPayload, dek);
+          sumHa += Number(decoded.hectares) || 0;
+        }
+        const totalHa = Math.round(sumHa * 100) / 100;
+        if (totalHa > 0) {
+          await updateDoc(doc(db, 'users', memberId), {
+            totalHectares: totalHa,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // Non-fatal member hectare summary sync
+      }
+    }
+  }
 
   const remainingDeletes: PendingDeleteEntry[] = [];
   for (const del of pendingDeletes) {
@@ -1117,7 +1488,31 @@ export async function createEncryptedBlock(params: {
   isCloudUser: boolean;
 }): Promise<HarvestBlock> {
   const { activeUser, payload, isOnline, isCloudUser } = params;
+  const blockErr = validateHarvestBlockInput(payload);
+  if (blockErr) {
+    throw new Error(blockErr);
+  }
   const dek = await getOrCreateMemberDek(activeUser.uid, activeUser.cooperativeId, isCloudUser);
+
+  // Recompute member totalHectares from all owned blocks and enforce schema limit (<= 5,000 Ha)
+  let nextTotalHectares = Math.round(Number(payload.hectares) * 100) / 100;
+  try {
+    const allStored = await loadAllStoredBlocks();
+    const ownStored = allStored.filter((b) => b.memberId === activeUser.uid);
+    let total = Number(payload.hectares) || 0;
+    for (const blk of ownStored) {
+      const decoded = await decryptPayload<HarvestBlockPayload>(blk.encryptedPayload, dek);
+      total += Number(decoded.hectares) || 0;
+    }
+    nextTotalHectares = Math.round(total * 100) / 100;
+  } catch {
+    nextTotalHectares = Math.round((activeUser.totalHectares + payload.hectares) * 100) / 100;
+  }
+
+  if (nextTotalHectares > 5000) {
+    throw new Error('Total luas seluruh blok kebun Anda maksimal 5.000 hektar.');
+  }
+
   const encryptedPayload = await encryptPayload(payload, dek, 1);
   const blockId = `blk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const nowIso = new Date().toISOString();
@@ -1143,6 +1538,10 @@ export async function createEncryptedBlock(params: {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        await updateDoc(doc(db, 'users', activeUser.uid), {
+          totalHectares: nextTotalHectares,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
       } catch (error) {
         await queuePendingBlock(blockId);
         if (isFirestorePermissionError(error)) {
@@ -1151,6 +1550,14 @@ export async function createEncryptedBlock(params: {
       }
     } else {
       await queuePendingBlock(blockId);
+    }
+  } else {
+    const savedMembers = await loadSavedMembers();
+    const baseMembers = savedMembers.length > 0 ? [...savedMembers] : [...DEMO_MEMBERS];
+    const idx = baseMembers.findIndex((m) => m.uid === activeUser.uid);
+    if (idx >= 0) {
+      baseMembers[idx] = { ...baseMembers[idx], totalHectares: nextTotalHectares };
+      await saveMembersList(baseMembers);
     }
   }
 
@@ -1198,6 +1605,11 @@ export async function saveLocalFarmerProfile(
     memberCode,
     cooperativeId: DEFAULT_COOP_ID,
     role: 'anggota',
+    committeeRole: 'Anggota',
+    monthlyDuesAmount: DEFAULT_MONTHLY_DUES_IDR,
+    unpaidDuesMonths: 0,
+    lastDuesPaidMonth: getLocalTodayIso().slice(0, 7),
+    accessFrozen: false,
     totalHectares: Number(input.hectares),
     village: input.village.trim(),
     phone: input.phone?.trim() || undefined,
@@ -1225,3 +1637,762 @@ export async function saveLocalFarmerProfile(
   await saveMembersList(members);
   return newMember;
 }
+
+export async function updateFarmerProfileAndBlock(params: {
+  activeUser: CoopMemberSummary;
+  cloudEmail: string | null;
+  isCloudUser: boolean;
+  isOnline: boolean;
+  existingBlocks: HarvestBlock[];
+  targetBlockId: string | null;
+  input: FarmerRegistrationInput;
+}): Promise<CoopMemberSummary> {
+  const {
+    activeUser,
+    cloudEmail,
+    isCloudUser,
+    isOnline,
+    existingBlocks,
+    targetBlockId,
+    input,
+  } = params;
+
+  const validationError = validateFarmerRegistrationInput(input);
+  if (validationError) {
+    throw new Error(validationError);
+  }
+
+  if (isCloudUser && !isOnline) {
+    throw new Error(
+      'HP sedang offline. Sambungkan internet untuk memperbarui profil kebun di cloud koperasi.'
+    );
+  }
+
+  const safeName = input.displayName.trim().slice(0, 100);
+  const safeVillage = input.village.trim().slice(0, 120);
+  const safePhone = input.phone?.trim().slice(0, 32) ?? '';
+  const blockHectares = Number(input.hectares);
+
+  const ownBlocks = existingBlocks.filter((b) => b.memberId === activeUser.uid);
+  const targetBlock =
+    (targetBlockId ? ownBlocks.find((b) => b.blockId === targetBlockId) : undefined) ??
+    ownBlocks[0];
+
+  const blockId =
+    targetBlock?.blockId ??
+    (isCloudUser
+      ? `blk-${activeUser.uid.slice(0, 12)}-1`
+      : `blk-${activeUser.uid.slice(-8)}-1`);
+
+  const rawTotalHa =
+    ownBlocks.length > 0
+      ? ownBlocks.reduce(
+          (sum, b) => sum + (b.blockId === blockId ? blockHectares : b.payload.hectares),
+          0
+        ) + (targetBlock ? 0 : blockHectares)
+      : blockHectares;
+  const nextTotalHectares = Math.round(rawTotalHa * 100) / 100;
+  if (nextTotalHectares > 5000) {
+    throw new Error('Total luas seluruh blok kebun Anda maksimal 5.000 hektar.');
+  }
+
+  const blockPayload: HarvestBlockPayload = {
+    name: input.blockName.trim(),
+    hectares: blockHectares,
+    plantingYear: Number(input.plantingYear),
+    palmCount: Math.round(Number(input.palmCount)),
+    soilType: input.soilType,
+    variety: input.variety.trim(),
+    ...(targetBlock?.payload.harvestScheduleMode
+      ? { harvestScheduleMode: targetBlock.payload.harvestScheduleMode }
+      : {}),
+    ...(targetBlock?.payload.harvestIntervalDays !== undefined
+      ? { harvestIntervalDays: targetBlock.payload.harvestIntervalDays }
+      : {}),
+    ...(targetBlock?.payload.fertilizerScheduleMode
+      ? { fertilizerScheduleMode: targetBlock.payload.fertilizerScheduleMode }
+      : {}),
+    ...(targetBlock?.payload.fertilizerIntervalDays !== undefined
+      ? { fertilizerIntervalDays: targetBlock.payload.fertilizerIntervalDays }
+      : {}),
+  };
+
+  const dek = await getOrCreateMemberDek(
+    activeUser.uid,
+    activeUser.cooperativeId,
+    isCloudUser
+  );
+  const encryptedPayload = await encryptPayload(blockPayload, dek, 1);
+  const nowIso = new Date().toISOString();
+
+  if (isCloudUser) {
+    const userPath = `users/${activeUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', activeUser.uid), {
+        displayName: safeName,
+        totalHectares: nextTotalHectares,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, userPath);
+      }
+      throw error;
+    }
+
+    const pvtPath = `users/${activeUser.uid}/private/info`;
+    try {
+      const pvtRef = doc(db, 'users', activeUser.uid, 'private', 'info');
+      const pvtSnap = await getDoc(pvtRef);
+      if (pvtSnap.exists()) {
+        const existingEmail =
+          typeof pvtSnap.data()?.email === 'string' ? pvtSnap.data().email : '';
+        await updateDoc(pvtRef, {
+          email: (cloudEmail ?? existingEmail).slice(0, 160),
+          phone: safePhone,
+          village: safeVillage,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(pvtRef, {
+          uid: activeUser.uid,
+          email: (cloudEmail ?? '').slice(0, 160),
+          phone: safePhone,
+          village: safeVillage,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, pvtPath);
+      }
+      throw error;
+    }
+
+    const blkPath = `harvestBlocks/${blockId}`;
+    try {
+      const blkRef = doc(db, 'harvestBlocks', blockId);
+      const blkSnap = await getDoc(blkRef);
+      if (blkSnap.exists()) {
+        await updateDoc(blkRef, {
+          encryptedPayload,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(blkRef, {
+          blockId,
+          memberId: activeUser.uid,
+          cooperativeId: activeUser.cooperativeId,
+          encryptedPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, blkPath);
+      }
+      throw error;
+    }
+  }
+
+  await saveEncryptedBlock({
+    blockId,
+    memberId: activeUser.uid,
+    cooperativeId: activeUser.cooperativeId,
+    encryptedPayload,
+    updatedAtIso: nowIso,
+  });
+
+  const updatedMember: CoopMemberSummary = {
+    ...activeUser,
+    displayName: safeName,
+    totalHectares: nextTotalHectares,
+    village: safeVillage,
+    phone: safePhone || undefined,
+  };
+
+  if (!isCloudUser) {
+    const saved = await loadSavedMembers();
+    const base = saved.length > 0 ? [...saved] : [...DEMO_MEMBERS];
+    const idx = base.findIndex((m) => m.uid === activeUser.uid);
+    if (idx >= 0) {
+      base[idx] = updatedMember;
+    } else {
+      base.push(updatedMember);
+    }
+    await saveMembersList(base);
+  }
+
+  return updatedMember;
+}
+
+export async function updateFarmerIdentityOnly(params: {
+  activeUser: CoopMemberSummary;
+  cloudEmail: string | null;
+  isCloudUser: boolean;
+  isOnline: boolean;
+  displayName: string;
+  village: string;
+  phone?: string;
+}): Promise<CoopMemberSummary> {
+  const { activeUser, cloudEmail, isCloudUser, isOnline, displayName, village, phone } = params;
+  const identityErr = validateFarmerIdentityStep({ displayName, village });
+  if (identityErr) {
+    throw new Error(identityErr);
+  }
+  if (phone && phone.trim().length > 32) {
+    throw new Error('Nomor HP / WhatsApp maksimal 32 karakter.');
+  }
+  if (isCloudUser && !isOnline) {
+    throw new Error(
+      'HP sedang offline. Sambungkan internet untuk memperbarui profil di cloud koperasi.'
+    );
+  }
+
+  const safeName = displayName.trim().slice(0, 100);
+  const safeVillage = village.trim().slice(0, 120);
+  const safePhone = phone?.trim().slice(0, 32) ?? '';
+
+  if (isCloudUser) {
+    const userPath = `users/${activeUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', activeUser.uid), {
+        displayName: safeName,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, userPath);
+      }
+      throw error;
+    }
+
+    const pvtPath = `users/${activeUser.uid}/private/info`;
+    try {
+      const pvtRef = doc(db, 'users', activeUser.uid, 'private', 'info');
+      const pvtSnap = await getDoc(pvtRef);
+      if (pvtSnap.exists()) {
+        const existingEmail =
+          typeof pvtSnap.data()?.email === 'string' ? pvtSnap.data().email : '';
+        await updateDoc(pvtRef, {
+          email: (cloudEmail ?? existingEmail).slice(0, 160),
+          phone: safePhone,
+          village: safeVillage,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(pvtRef, {
+          uid: activeUser.uid,
+          email: (cloudEmail ?? '').slice(0, 160),
+          phone: safePhone,
+          village: safeVillage,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, pvtPath);
+      }
+      throw error;
+    }
+  }
+
+  const updatedMember: CoopMemberSummary = {
+    ...activeUser,
+    displayName: safeName,
+    village: safeVillage,
+    phone: safePhone || undefined,
+  };
+
+  if (!isCloudUser) {
+    const saved = await loadSavedMembers();
+    const base = saved.length > 0 ? [...saved] : [...DEMO_MEMBERS];
+    const idx = base.findIndex((m) => m.uid === activeUser.uid);
+    if (idx >= 0) {
+      base[idx] = updatedMember;
+    } else {
+      base.push(updatedMember);
+    }
+    await saveMembersList(base);
+  }
+
+  return updatedMember;
+}
+
+export async function deleteEncryptedBlockRecord(params: {
+  activeUser: CoopMemberSummary;
+  blockId: string;
+  existingBlocks: HarvestBlock[];
+  isOnline: boolean;
+  isCloudUser: boolean;
+}): Promise<CoopMemberSummary> {
+  const { activeUser, blockId, existingBlocks, isOnline, isCloudUser } = params;
+  const ownBlocks = existingBlocks.filter((b) => b.memberId === activeUser.uid);
+  const target = ownBlocks.find((b) => b.blockId === blockId);
+  if (!target) {
+    throw new Error('Blok kebun yang ingin dihapus tidak ditemukan.');
+  }
+  if (ownBlocks.length <= 1) {
+    throw new Error('Minimal harus menyisakan 1 blok kebun pada akun Anda.');
+  }
+  if (isCloudUser && !isOnline) {
+    throw new Error(
+      'HP sedang offline. Sambungkan internet terlebih dahulu untuk menghapus blok kebun dari cloud.'
+    );
+  }
+
+  const remainingBlocks = ownBlocks.filter((b) => b.blockId !== blockId);
+  const nextTotalHectares =
+    Math.round(remainingBlocks.reduce((sum, b) => sum + (Number(b.payload.hectares) || 0), 0) * 100) /
+    100;
+
+  if (isCloudUser) {
+    const blkPath = `harvestBlocks/${blockId}`;
+    try {
+      await deleteDoc(doc(db, 'harvestBlocks', blockId));
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, blkPath);
+      }
+      throw error;
+    }
+    const userPath = `users/${activeUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', activeUser.uid), {
+        totalHectares: nextTotalHectares,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, userPath);
+      }
+    }
+  }
+
+  await deleteEncryptedBlock(blockId);
+  const pendingIds = await loadPendingBlockIds();
+  if (pendingIds.includes(blockId)) {
+    await savePendingBlockIds(pendingIds.filter((id) => id !== blockId));
+  }
+
+  const updatedMember: CoopMemberSummary = {
+    ...activeUser,
+    totalHectares: nextTotalHectares,
+  };
+
+  if (!isCloudUser) {
+    const saved = await loadSavedMembers();
+    const base = saved.length > 0 ? [...saved] : [...DEMO_MEMBERS];
+    const idx = base.findIndex((m) => m.uid === activeUser.uid);
+    if (idx >= 0) {
+      base[idx] = { ...base[idx], totalHectares: nextTotalHectares };
+      await saveMembersList(base);
+    }
+  }
+
+  return updatedMember;
+}
+
+export async function updateBlockSchedule(params: {
+  activeUser: CoopMemberSummary;
+  block: HarvestBlock;
+  schedule: BlockScheduleUpdateInput;
+  isOnline: boolean;
+  isCloudUser: boolean;
+}): Promise<HarvestBlock> {
+  const { activeUser, block, schedule, isOnline, isCloudUser } = params;
+  const validationErr = validateBlockScheduleInput(schedule);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+
+  const nextPayload: HarvestBlockPayload = {
+    name: block.payload.name,
+    hectares: block.payload.hectares,
+    plantingYear: block.payload.plantingYear,
+    palmCount: block.payload.palmCount,
+    soilType: block.payload.soilType,
+    variety: block.payload.variety,
+    harvestScheduleMode: schedule.harvestScheduleMode,
+    ...(schedule.harvestScheduleMode === 'custom' && schedule.harvestIntervalDays
+      ? { harvestIntervalDays: Math.round(schedule.harvestIntervalDays) }
+      : {}),
+    fertilizerScheduleMode: schedule.fertilizerScheduleMode,
+    ...(schedule.fertilizerScheduleMode === 'custom' && schedule.fertilizerIntervalDays
+      ? { fertilizerIntervalDays: Math.round(schedule.fertilizerIntervalDays) }
+      : {}),
+  };
+
+  const dek = await getOrCreateMemberDek(
+    block.memberId || activeUser.uid,
+    block.cooperativeId || activeUser.cooperativeId,
+    isCloudUser
+  );
+  const encryptedPayload = await encryptPayload(nextPayload, dek, 1);
+  const nowIso = new Date().toISOString();
+
+  await saveEncryptedBlock({
+    blockId: block.blockId,
+    memberId: block.memberId,
+    cooperativeId: block.cooperativeId,
+    encryptedPayload,
+    updatedAtIso: nowIso,
+  });
+
+  if (isCloudUser) {
+    if (isOnline) {
+      const path = `harvestBlocks/${block.blockId}`;
+      try {
+        const blkRef = doc(db, 'harvestBlocks', block.blockId);
+        const blkSnap = await getDoc(blkRef);
+        if (blkSnap.exists()) {
+          await updateDoc(blkRef, {
+            encryptedPayload,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(blkRef, {
+            blockId: block.blockId,
+            memberId: block.memberId,
+            cooperativeId: block.cooperativeId,
+            encryptedPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (error) {
+        await queuePendingBlock(block.blockId);
+        if (isFirestorePermissionError(error)) {
+          handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+      }
+    } else {
+      await queuePendingBlock(block.blockId);
+    }
+  }
+
+  return {
+    ...block,
+    payload: nextPayload,
+    encryptedPayload,
+    updatedAtIso: nowIso,
+  };
+}
+
+function mapAssetDocToItem(d: Record<string, unknown>): CoopAssetItem {
+  const category: CoopAssetCategory =
+    d.category === 'Aset Hibah' ? 'Aset Hibah' : 'Aset Lainnya';
+  const condition: CoopAssetCondition =
+    d.condition === 'Perlu Perawatan' || d.condition === 'Rusak' ? d.condition : 'Baik';
+  return {
+    assetId: String(d.assetId ?? ''),
+    cooperativeId: String(d.cooperativeId ?? DEFAULT_COOP_ID),
+    name: String(d.name ?? ''),
+    category,
+    source: String(d.source ?? ''),
+    estimatedValue: typeof d.estimatedValue === 'number' ? d.estimatedValue : 0,
+    quantity: typeof d.quantity === 'number' ? Math.max(1, Math.round(d.quantity)) : 1,
+    unit: String(d.unit ?? 'Unit'),
+    acquiredYear: typeof d.acquiredYear === 'number' ? Math.round(d.acquiredYear) : 2025,
+    condition,
+    notes: String(d.notes ?? ''),
+    recordedByUid: String(d.recordedByUid ?? ''),
+    recordedByName: String(d.recordedByName ?? ''),
+    updatedAtIso: d.updatedAt && typeof (d.updatedAt as { toDate?: () => Date }).toDate === 'function'
+      ? (d.updatedAt as { toDate: () => Date }).toDate().toISOString()
+      : typeof d.updatedAtIso === 'string'
+        ? d.updatedAtIso
+        : new Date().toISOString(),
+  };
+}
+
+export async function loadCoopAssets(
+  isCloudUser: boolean,
+  isOnline: boolean
+): Promise<CoopAssetItem[]> {
+  if (!isCloudUser) {
+    await ensureEncryptedSeedVault();
+    const localAssets = await loadSavedCoopAssets(false);
+    return localAssets.length > 0 ? localAssets : DEFAULT_COOP_ASSETS;
+  }
+
+  if (isOnline) {
+    try {
+      const snap = await getDocs(query(collection(db, 'coopAssets'), limit(200)));
+      const cloudAssets = snap.docs
+        .map((d) => mapAssetDocToItem(d.data() as Record<string, unknown>))
+        .filter((a) => Boolean(a.assetId))
+        .sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
+      await saveCoopAssetsList(cloudAssets, true);
+      return cloudAssets;
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.LIST, 'coopAssets');
+      }
+    }
+  }
+
+  return loadSavedCoopAssets(true);
+}
+
+export async function saveCoopAsset(params: {
+  existingAssetId?: string | null;
+  input: CoopAssetFormInput;
+  actor: CoopMemberSummary;
+  isCloudUser: boolean;
+  isOnline: boolean;
+}): Promise<CoopAssetItem> {
+  const { existingAssetId, input, actor, isCloudUser, isOnline } = params;
+  if (!canAccessCoopAssets(actor)) {
+    throw new Error('Hanya Admin / Owner atau Bendahara Koperasi yang dapat mengelola aset.');
+  }
+  const validationErr = validateCoopAssetInput(input);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+  if (isCloudUser && !isOnline) {
+    throw new Error('Sambungkan internet untuk menyimpan data aset ke cloud koperasi.');
+  }
+
+  const assetId =
+    existingAssetId && existingAssetId.trim()
+      ? existingAssetId.trim()
+      : `asset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const nowIso = new Date().toISOString();
+  const nextItem: CoopAssetItem = {
+    assetId,
+    cooperativeId: actor.cooperativeId || DEFAULT_COOP_ID,
+    name: input.name.trim().slice(0, 120),
+    category: input.category,
+    source: input.source.trim().slice(0, 120),
+    estimatedValue: Math.round(Number(input.estimatedValue)),
+    quantity: Math.round(Number(input.quantity)),
+    unit: input.unit.trim().slice(0, 32),
+    acquiredYear: Math.round(Number(input.acquiredYear)),
+    condition: input.condition,
+    notes: input.notes.trim().slice(0, 400),
+    recordedByUid: actor.uid,
+    recordedByName: actor.displayName.slice(0, 100) || 'Pengurus Koperasi',
+    updatedAtIso: nowIso,
+  };
+
+  if (isCloudUser) {
+    const path = `coopAssets/${assetId}`;
+    try {
+      const ref = doc(db, 'coopAssets', assetId);
+      const existingSnap = existingAssetId ? await getDoc(ref) : null;
+      if (existingSnap?.exists()) {
+        await updateDoc(ref, {
+          name: nextItem.name,
+          category: nextItem.category,
+          source: nextItem.source,
+          estimatedValue: nextItem.estimatedValue,
+          quantity: nextItem.quantity,
+          unit: nextItem.unit,
+          acquiredYear: nextItem.acquiredYear,
+          condition: nextItem.condition,
+          notes: nextItem.notes,
+          recordedByUid: nextItem.recordedByUid,
+          recordedByName: nextItem.recordedByName,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          assetId: nextItem.assetId,
+          cooperativeId: nextItem.cooperativeId,
+          name: nextItem.name,
+          category: nextItem.category,
+          source: nextItem.source,
+          estimatedValue: nextItem.estimatedValue,
+          quantity: nextItem.quantity,
+          unit: nextItem.unit,
+          acquiredYear: nextItem.acquiredYear,
+          condition: nextItem.condition,
+          notes: nextItem.notes,
+          recordedByUid: nextItem.recordedByUid,
+          recordedByName: nextItem.recordedByName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.WRITE, path);
+      }
+      throw error;
+    }
+  }
+
+  const currentLocal = await loadSavedCoopAssets(isCloudUser);
+  const baseList = currentLocal.length > 0 ? currentLocal : isCloudUser ? [] : DEFAULT_COOP_ASSETS;
+  const idx = baseList.findIndex((item) => item.assetId === assetId);
+  const updatedList =
+    idx >= 0
+      ? baseList.map((item) => (item.assetId === assetId ? nextItem : item))
+      : [nextItem, ...baseList];
+  await saveCoopAssetsList(updatedList, isCloudUser);
+  return nextItem;
+}
+
+export async function deleteCoopAsset(params: {
+  assetId: string;
+  actor: CoopMemberSummary;
+  isCloudUser: boolean;
+  isOnline: boolean;
+}): Promise<void> {
+  const { assetId, actor, isCloudUser, isOnline } = params;
+  if (!canAccessCoopAssets(actor)) {
+    throw new Error('Hanya Admin / Owner atau Bendahara Koperasi yang dapat menghapus aset.');
+  }
+  if (!assetId) {
+    throw new Error('ID aset tidak valid.');
+  }
+  if (isCloudUser && !isOnline) {
+    throw new Error('Sambungkan internet untuk menghapus data aset dari cloud koperasi.');
+  }
+
+  if (isCloudUser) {
+    const path = `coopAssets/${assetId}`;
+    try {
+      await deleteDoc(doc(db, 'coopAssets', assetId));
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, path);
+      }
+      throw error;
+    }
+  }
+
+  const currentLocal = await loadSavedCoopAssets(isCloudUser);
+  await saveCoopAssetsList(currentLocal.filter((a) => a.assetId !== assetId), isCloudUser);
+}
+
+export async function updateMemberCommitteeAndDues(params: {
+  actor: CoopMemberSummary;
+  targetMember: CoopMemberSummary;
+  updates: MemberDuesUpdateInput;
+  isCloudUser: boolean;
+  isOnline: boolean;
+}): Promise<CoopMemberSummary> {
+  const { actor, targetMember, updates, isCloudUser, isOnline } = params;
+  if (!canAccessCoopAssets(actor)) {
+    throw new Error('Hanya Admin / Owner atau Bendahara yang berwenang mengatur iuran dan akses anggota.');
+  }
+  if (updates.committeeRole !== undefined && actor.role !== 'pengurus') {
+    throw new Error('Hanya Admin / Owner Koperasi yang dapat menunjuk atau mengubah jabatan pengurus & Bendahara.');
+  }
+  if (updates.accessFrozen === true && targetMember.role === 'pengurus') {
+    throw new Error('Akun Admin / Owner Koperasi utama tidak dapat dibekukan.');
+  }
+  if (updates.accessFrozen === true && targetMember.uid === actor.uid) {
+    throw new Error('Anda tidak dapat membekukan akun Anda sendiri yang sedang digunakan.');
+  }
+
+  const validationErr = validateMemberDuesUpdate(updates);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+  if (isCloudUser && !isOnline) {
+    throw new Error('Sambungkan internet untuk memperbarui status iuran dan akses anggota di cloud.');
+  }
+
+  const nextCommitteeRole =
+    updates.committeeRole !== undefined
+      ? updates.committeeRole
+      : targetMember.committeeRole ?? (targetMember.role === 'pengurus' ? 'Ketua' : 'Anggota');
+  const nextMonthlyDues =
+    updates.monthlyDuesAmount !== undefined
+      ? Math.round(updates.monthlyDuesAmount)
+      : (targetMember.monthlyDuesAmount ?? DEFAULT_MONTHLY_DUES_IDR);
+  const nextUnpaidMonths =
+    updates.unpaidDuesMonths !== undefined
+      ? Math.round(updates.unpaidDuesMonths)
+      : (targetMember.unpaidDuesMonths ?? 0);
+  const nextLastPaidMonth =
+    updates.lastDuesPaidMonth !== undefined
+      ? updates.lastDuesPaidMonth
+      : (targetMember.lastDuesPaidMonth ?? '');
+  const nextAccessFrozen =
+    updates.accessFrozen !== undefined
+      ? updates.accessFrozen
+      : Boolean(targetMember.accessFrozen);
+  const nextFrozenReason =
+    nextAccessFrozen
+      ? (updates.frozenReason ?? targetMember.frozenReason ?? 'Menunggak iuran kas koperasi minimal 2 bulan sesuai AD/ART kelompok.').slice(0, 200)
+      : '';
+  const nextFrozenAtIso = nextAccessFrozen
+    ? (targetMember.accessFrozen && targetMember.frozenAtIso
+        ? targetMember.frozenAtIso
+        : new Date().toISOString())
+    : '';
+
+  if (isCloudUser) {
+    const userPath = `users/${targetMember.uid}`;
+    const patch: Record<string, unknown> = {
+      monthlyDuesAmount: nextMonthlyDues,
+      unpaidDuesMonths: nextUnpaidMonths,
+      lastDuesPaidMonth: nextLastPaidMonth,
+      accessFrozen: nextAccessFrozen,
+      frozenReason: nextFrozenReason,
+      frozenAtIso: nextFrozenAtIso,
+      updatedAt: serverTimestamp(),
+    };
+    if (updates.committeeRole !== undefined && actor.role === 'pengurus') {
+      patch.committeeRole = nextCommitteeRole;
+    }
+
+    try {
+      await updateDoc(doc(db, 'users', targetMember.uid), patch);
+
+      if (updates.committeeRole !== undefined && actor.role === 'pengurus') {
+        const treasurerRef = doc(db, 'coopTreasurers', targetMember.uid);
+        if (nextCommitteeRole === 'Bendahara') {
+          const existingTreas = await getDoc(treasurerRef);
+          if (!existingTreas.exists()) {
+            await setDoc(treasurerRef, {
+              uid: targetMember.uid,
+              roleTitle: 'Bendahara',
+              grantedBy: actor.uid,
+              createdAt: serverTimestamp(),
+            });
+          }
+        } else {
+          await deleteDoc(treasurerRef).catch(() => {});
+        }
+      }
+    } catch (error) {
+      if (isFirestorePermissionError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, userPath);
+      }
+      throw error;
+    }
+  }
+
+  const updatedMember: CoopMemberSummary = {
+    ...targetMember,
+    committeeRole: nextCommitteeRole,
+    monthlyDuesAmount: nextMonthlyDues,
+    unpaidDuesMonths: nextUnpaidMonths,
+    lastDuesPaidMonth: nextLastPaidMonth || undefined,
+    accessFrozen: nextAccessFrozen,
+    frozenReason: nextFrozenReason || undefined,
+    frozenAtIso: nextFrozenAtIso || undefined,
+  };
+
+  if (!isCloudUser) {
+    const saved = await loadSavedMembers();
+    const base = saved.length > 0 ? [...saved] : [...DEMO_MEMBERS];
+    const idx = base.findIndex((m) => m.uid === targetMember.uid);
+    if (idx >= 0) {
+      base[idx] = updatedMember;
+    } else {
+      base.push(updatedMember);
+    }
+    await saveMembersList(base);
+  }
+
+  return updatedMember;
+}
+
+

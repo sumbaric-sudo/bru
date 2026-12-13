@@ -1,4 +1,5 @@
 import type {
+  CoopAssetItem,
   CoopMemberSummary,
   EncryptedPayload,
   HarvestBlock,
@@ -82,68 +83,91 @@ function openVaultDb(): Promise<IDBDatabase> {
   return cachedDbPromise;
 }
 
+function readFallbackList<T>(storeName: string): T[] {
+  try {
+    const raw = localStorage.getItem(`${FALLBACK_STORAGE_PREFIX}${storeName}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeFallbackList<T>(storeName: string, list: T[]): void {
+  try {
+    localStorage.setItem(`${FALLBACK_STORAGE_PREFIX}${storeName}`, JSON.stringify(list));
+  } catch {
+    // Ignore fallback storage quota/privacy restrictions
+  }
+}
+
 async function idbGetAll<T>(storeName: string): Promise<T[]> {
   if (!hasIndexedDb()) {
-    try {
-      const raw = localStorage.getItem(`${FALLBACK_STORAGE_PREFIX}${storeName}`);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as T[]) : [];
-    } catch {
-      return [];
-    }
+    return readFallbackList<T>(storeName);
   }
-  const db = await openVaultDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readonly');
-    const store = tx.objectStore(storeName);
-    const req = store.getAll();
-    req.onsuccess = () => resolve((req.result as T[]) || []);
-    req.onerror = () => reject(req.error);
-  });
+  try {
+    const db = await openVaultDb();
+    return await new Promise<T[]>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result as T[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return readFallbackList<T>(storeName);
+  }
 }
 
 async function idbPut<T>(storeName: string, item: T, keyField?: keyof T): Promise<void> {
   if (!hasIndexedDb()) {
-    const list = await idbGetAll<T>(storeName);
+    const list = readFallbackList<T>(storeName);
     const keyVal = keyField ? item[keyField] : undefined;
     const next = keyVal !== undefined
       ? [...list.filter((x) => x[keyField!] !== keyVal), item]
       : [...list, item];
-    try {
-      localStorage.setItem(`${FALLBACK_STORAGE_PREFIX}${storeName}`, JSON.stringify(next));
-    } catch {
-      // Ignore fallback storage quota/privacy restrictions
-    }
+    writeFallbackList(storeName, next);
     return;
   }
-  const db = await openVaultDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(item);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  try {
+    const db = await openVaultDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).put(item);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    const list = readFallbackList<T>(storeName);
+    const keyVal = keyField ? item[keyField] : undefined;
+    const next = keyVal !== undefined
+      ? [...list.filter((x) => x[keyField!] !== keyVal), item]
+      : [...list, item];
+    writeFallbackList(storeName, next);
+  }
 }
 
 async function idbDelete(storeName: string, keyValue: string, keyField = 'txId'): Promise<void> {
   if (!hasIndexedDb()) {
-    const list = await idbGetAll<Record<string, unknown>>(storeName);
+    const list = readFallbackList<Record<string, unknown>>(storeName);
     const next = list.filter((x) => x[keyField] !== keyValue);
-    try {
-      localStorage.setItem(`${FALLBACK_STORAGE_PREFIX}${storeName}`, JSON.stringify(next));
-    } catch {
-      // Ignore fallback storage quota/privacy restrictions
-    }
+    writeFallbackList(storeName, next);
     return;
   }
-  const db = await openVaultDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).delete(keyValue);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  try {
+    const db = await openVaultDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(keyValue);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    const list = readFallbackList<Record<string, unknown>>(storeName);
+    const next = list.filter((x) => x[keyField] !== keyValue);
+    writeFallbackList(storeName, next);
+  }
 }
 
 export async function loadAllEncryptedTransactions(): Promise<StoredEncryptedTxRecord[]> {
@@ -176,6 +200,10 @@ export async function saveEncryptedBlock(
   await idbPut(STORE_BLOCKS, block, 'blockId');
 }
 
+export async function deleteEncryptedBlock(blockId: string): Promise<void> {
+  await idbDelete(STORE_BLOCKS, blockId, 'blockId');
+}
+
 export async function loadKeyVaultEntries(): Promise<StoredKeyEntry[]> {
   return idbGetAll<StoredKeyEntry>(STORE_KEYS);
 }
@@ -194,26 +222,87 @@ export async function saveMeta<T>(key: string, value: T): Promise<void> {
   await idbPut(STORE_META, { key, value }, 'key');
 }
 
-export async function loadSecurityLockConfig(): Promise<SecurityLockConfig> {
+function securityLockMetaKey(uid?: string): string {
+  return uid ? `security_lock_config::${uid}` : 'security_lock_config';
+}
+
+export async function loadSecurityLockConfig(uid?: string): Promise<SecurityLockConfig> {
+  const defaultCfg: SecurityLockConfig = {
+    pinEnabled: false,
+    biometricEnabled: false,
+    autoLockMinutes: 5,
+  };
+  if (uid) {
+    const scoped = await loadMeta<SecurityLockConfig>(securityLockMetaKey(uid));
+    if (scoped) return scoped;
+    return defaultCfg;
+  }
   const stored = await loadMeta<SecurityLockConfig>('security_lock_config');
-  return (
-    stored ?? {
-      pinEnabled: false,
-      biometricEnabled: false,
-      autoLockMinutes: 5,
-    }
-  );
+  return stored ?? defaultCfg;
 }
 
-export async function saveSecurityLockConfig(config: SecurityLockConfig): Promise<void> {
-  await saveMeta('security_lock_config', config);
+export async function saveSecurityLockConfig(
+  config: SecurityLockConfig,
+  uid?: string
+): Promise<void> {
+  await saveMeta(securityLockMetaKey(uid), config);
 }
 
-export async function loadSavedMembers(): Promise<CoopMemberSummary[]> {
-  const members = await loadMeta<CoopMemberSummary[]>('coop_members');
+export async function loadSavedMembers(isCloudUser = false): Promise<CoopMemberSummary[]> {
+  const key = isCloudUser ? 'cloud_coop_members' : 'coop_members';
+  const members = await loadMeta<CoopMemberSummary[]>(key);
   return members ?? [];
 }
 
-export async function saveMembersList(members: CoopMemberSummary[]): Promise<void> {
-  await saveMeta('coop_members', members);
+export async function saveMembersList(
+  members: CoopMemberSummary[],
+  isCloudUser = false
+): Promise<void> {
+  const key = isCloudUser ? 'cloud_coop_members' : 'coop_members';
+  await saveMeta(key, members);
+}
+
+export async function loadSavedCoopAssets(isCloudUser = false): Promise<CoopAssetItem[]> {
+  const key = isCloudUser ? 'cloud_coop_assets' : 'coop_assets';
+  const assets = await loadMeta<CoopAssetItem[]>(key);
+  return Array.isArray(assets) ? assets : [];
+}
+
+export async function saveCoopAssetsList(
+  assets: CoopAssetItem[],
+  isCloudUser = false
+): Promise<void> {
+  const key = isCloudUser ? 'cloud_coop_assets' : 'coop_assets';
+  await saveMeta(key, assets);
+}
+
+export async function purgeMemberLocalVaultData(
+  memberId: string,
+  isCloudUser = false
+): Promise<void> {
+  const [txs, blocks, members] = await Promise.all([
+    loadAllEncryptedTransactions(),
+    loadAllStoredBlocks(),
+    loadSavedMembers(isCloudUser),
+  ]);
+
+  for (const tx of txs) {
+    if (tx.memberId === memberId) {
+      await idbDelete(STORE_TX, tx.txId, 'txId');
+    }
+  }
+  for (const blk of blocks) {
+    if (blk.memberId === memberId) {
+      await idbDelete(STORE_BLOCKS, blk.blockId, 'blockId');
+    }
+  }
+  await idbDelete(STORE_KEYS, memberId, 'memberId');
+  await idbDelete(STORE_META, securityLockMetaKey(memberId), 'key');
+
+  if (members.length > 0) {
+    await saveMembersList(
+      members.filter((m) => m.uid !== memberId),
+      isCloudUser
+    );
+  }
 }

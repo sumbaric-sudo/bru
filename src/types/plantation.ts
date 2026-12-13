@@ -22,6 +22,8 @@ export interface EncryptedPayload {
   keyVersion: number;
 }
 
+export type ScheduleMode = 'recommended' | 'custom';
+
 export interface HarvestBlockPayload {
   name: string;
   hectares: number;
@@ -29,6 +31,10 @@ export interface HarvestBlockPayload {
   palmCount: number;
   soilType: 'Mineral' | 'Gambut' | 'Bukit';
   variety: string;
+  harvestScheduleMode?: ScheduleMode;
+  harvestIntervalDays?: number;
+  fertilizerScheduleMode?: ScheduleMode;
+  fertilizerIntervalDays?: number;
 }
 
 export interface HarvestBlock {
@@ -40,9 +46,19 @@ export interface HarvestBlock {
   updatedAtIso: string;
 }
 
+export interface TransactionLineItem {
+  productName: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  subtotal: number;
+}
+
 export interface PlantationTransactionPayload {
   dateIso: string; // YYYY-MM-DD
   category: TransactionCategory;
+  productName?: string; // e.g., "NPK 13-6-27-4+0.65B", "TBS Matang Grade A"
+  lineItems?: TransactionLineItem[];
   blockId: string;
   blockName: string;
   // Palm oil harvest specific fields (for income)
@@ -53,7 +69,7 @@ export interface PlantationTransactionPayload {
   transportDeduction?: number;
   grossAmount?: number;
   // Expense specific fields
-  itemQuantity?: string; // e.g., "12 Sak NPK 15-15-15" or "4 HOK"
+  itemQuantity?: string; // e.g., "12 Sak NPK 13-6-27-4+0.65B" or "4 HOK"
   workerCount?: number;
   // Common fields
   netAmount: number;
@@ -80,12 +96,48 @@ export interface DecryptedTransaction {
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 
+export type CommitteeRole =
+  | 'Ketua'
+  | 'Wakil Ketua'
+  | 'Bendahara'
+  | 'Sekretaris I'
+  | 'Sekretaris II'
+  | 'Anggota';
+
+export type CoopAssetCategory = 'Aset Hibah' | 'Aset Lainnya';
+
+export type CoopAssetCondition = 'Baik' | 'Perlu Perawatan' | 'Rusak';
+
+export interface CoopAssetItem {
+  assetId: string;
+  cooperativeId: string;
+  name: string;
+  category: CoopAssetCategory;
+  source: string;
+  estimatedValue: number;
+  quantity: number;
+  unit: string;
+  acquiredYear: number;
+  condition: CoopAssetCondition;
+  notes: string;
+  recordedByUid: string;
+  recordedByName: string;
+  updatedAtIso: string;
+}
+
 export interface CoopMemberSummary {
   uid: string;
   displayName: string;
   memberCode: string;
   cooperativeId: string;
   role: UserRole;
+  committeeRole?: CommitteeRole;
+  monthlyDuesAmount?: number;
+  unpaidDuesMonths?: number;
+  lastDuesPaidMonth?: string;
+  accessFrozen?: boolean;
+  frozenReason?: string;
+  frozenAtIso?: string;
   totalHectares: number;
   village?: string;
   phone?: string;

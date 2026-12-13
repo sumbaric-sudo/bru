@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BarChart3, Download, PieChart, Printer } from 'lucide-react';
+import { BarChart3, Download, FileText, PieChart } from 'lucide-react';
 import type { DecryptedTransaction, MonthlyFinancialReport } from '../types/plantation';
 import {
-  buildMonthlyReportCsv,
   formatIdr,
   formatMonthLabel,
   formatNumber,
   getAvailableYears,
   paginateItems,
 } from '../utils/calculations';
+import { formatFriendlyErrorMessage } from '../utils/authValidation';
+import {
+  exportFarmerReportPdf,
+  exportFarmerReportXlsx,
+  type CommitteeSignatories,
+} from '../utils/exportReports';
 
 interface MonthlyReportViewProps {
   report: MonthlyFinancialReport;
@@ -17,6 +22,7 @@ interface MonthlyReportViewProps {
   onSelectMonth: (monthKey: string) => void;
   transactions: DecryptedTransaction[];
   viewerDisplayName: string;
+  signatories?: CommitteeSignatories;
 }
 
 const EXPENSE_BAR_COLORS = [
@@ -42,10 +48,16 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
   onSelectMonth,
   transactions,
   viewerDisplayName,
+  signatories = {
+    ketuaName: 'Ketua Koperasi',
+    bendaharaName: 'Bendahara Koperasi',
+  },
 }) => {
   const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'all' | 'income' | 'expense'>('all');
   const [ledgerSearch, setLedgerSearch] = useState('');
   const [page, setPage] = useState(1);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
 
   // Visual chart view mode toggles & mobile tap callout states
   const [summaryVisualMode, setSummaryVisualMode] = useState<'ringkas' | 'grafik'>('ringkas');
@@ -80,7 +92,8 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
       if (ledgerTypeFilter !== 'all' && tx.txType !== ledgerTypeFilter) return false;
       if (ledgerSearch.trim()) {
         const q = ledgerSearch.toLowerCase();
-        const hay = `${tx.payload.category} ${tx.payload.blockName} ${tx.payload.counterparty} ${tx.payload.notes}`.toLowerCase();
+        const lineNames = (tx.payload.lineItems || []).map((i) => i.productName).join(' ');
+        const hay = `${tx.payload.category} ${tx.payload.productName || ''} ${tx.payload.itemQuantity || ''} ${lineNames} ${tx.payload.blockName} ${tx.payload.counterparty} ${tx.payload.notes}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -96,18 +109,39 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
     [filteredMonthTransactions, page]
   );
 
-  const handleDownloadCsv = () => {
-    const csv = buildMonthlyReportCsv(report, transactions, viewerDisplayName);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `laporan-sawitkas-${selectedMonthKey}.csv`;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const handleDownloadXlsx = async () => {
+    setExportError(null);
+    setExportingXlsx(true);
+    try {
+      await exportFarmerReportXlsx({
+        report,
+        transactions,
+        viewerDisplayName,
+        signatories,
+      });
+    } catch (err) {
+      setExportError(
+        formatFriendlyErrorMessage(err, 'Gagal mengunduh laporan Excel (.xlsx).')
+      );
+    } finally {
+      setExportingXlsx(false);
+    }
+  };
+
+  const handleDownloadPdf = () => {
+    setExportError(null);
+    try {
+      exportFarmerReportPdf({
+        report,
+        transactions,
+        viewerDisplayName,
+        signatories,
+      });
+    } catch (err) {
+      setExportError(
+        formatFriendlyErrorMessage(err, 'Gagal membuat laporan PDF resmi.')
+      );
+    }
   };
 
   // Visual chart scale
@@ -245,22 +279,29 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
           </select>
           <button
             type="button"
-            onClick={handleDownloadCsv}
-            className="h-11 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-2 whitespace-nowrap"
+            disabled={exportingXlsx}
+            onClick={handleDownloadXlsx}
+            className="h-11 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-2 whitespace-nowrap"
           >
             <Download className="w-4 h-4 text-[#15803D]" />
-            Unduh CSV
+            {exportingXlsx ? 'Menyiapkan XLSX...' : 'Unduh XLSX'}
           </button>
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={handleDownloadPdf}
             className="h-11 px-4 rounded-xl bg-[#11221B] hover:bg-[#1D352B] text-white text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap"
           >
-            <Printer className="w-4 h-4" />
-            Cetak Laporan
+            <FileText className="w-4 h-4" />
+            Cetak PDF
           </button>
         </div>
       </div>
+
+      {exportError && (
+        <p role="alert" className="text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
+          {exportError}
+        </p>
+      )}
 
       {/* Executive Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -482,10 +523,10 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
       {/* Expense Breakdown & Ledger */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <section className="lg:col-span-5 bg-white border border-[#E2E6DF] rounded-2xl p-5 space-y-4">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5">
+            <div className="min-w-0">
               <h3 className="text-lg font-semibold text-[#11221B]">
-                Grafik & Rincian Pengeluaran Kebun
+                Grafik &amp; Rincian Pengeluaran Kebun
               </h3>
               <p className="text-sm text-slate-700 mt-0.5">
                 Pembagian porsi biaya pupuk, upah panen, dan perawatan
@@ -496,7 +537,7 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
               onClick={() =>
                 setExpenseVisualMode((prev) => (prev === 'daftar' ? 'lingkaran' : 'daftar'))
               }
-              className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-[#F7F8F5] hover:bg-emerald-50 text-xs sm:text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5 shrink-0 print:hidden"
+              className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-[#F7F8F5] hover:bg-emerald-50 text-xs sm:text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5 self-start shrink-0 whitespace-nowrap print:hidden"
             >
               <PieChart className="w-4 h-4 text-[#C2410C]" />
               {expenseVisualMode === 'daftar' ? 'Grafik Lingkaran' : 'Tampilan Daftar'}
@@ -729,7 +770,10 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="text-sm font-bold text-[#11221B]">{tx.payload.category}</p>
+                        <p className="text-sm font-bold text-[#11221B]">
+                          {tx.payload.category}
+                          {tx.payload.productName ? ` · ${tx.payload.productName}` : ''}
+                        </p>
                         <p className="text-xs font-mono text-slate-600">{tx.payload.dateIso}</p>
                       </div>
                       <span
@@ -744,6 +788,7 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
                     <p className="text-xs text-slate-700">
                       {tx.payload.blockName} · {tx.payload.counterparty}
                       {tx.payload.tbsWeightKg ? ` · ${formatNumber(tx.payload.tbsWeightKg)} kg` : ''}
+                      {tx.payload.itemQuantity ? ` · ${tx.payload.itemQuantity}` : ''}
                     </p>
                   </div>
                 ))}
@@ -768,9 +813,11 @@ export const MonthlyReportView: React.FC<MonthlyReportViewProps> = ({
                         <td className="py-3.5 pr-3">
                           <p className="font-semibold text-[#11221B]">
                             {tx.payload.category}
+                            {tx.payload.productName ? ` · ${tx.payload.productName}` : ''}
                           </p>
                           <p className="text-sm text-slate-700">
                             {tx.payload.blockName} · {tx.payload.counterparty}
+                            {tx.payload.itemQuantity ? ` · ${tx.payload.itemQuantity}` : ''}
                           </p>
                         </td>
                         <td className="py-3.5 pr-3 text-right font-mono text-sm tabular-nums text-slate-700">

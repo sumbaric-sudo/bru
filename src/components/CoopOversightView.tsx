@@ -1,6 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Eye, ShieldAlert, Users, XCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  Download,
+  Eye,
+  FileText,
+  ShieldAlert,
+  Trash2,
+  Users,
+  XCircle,
+} from 'lucide-react';
 import type { CoopMemberSummary, DecryptedTransaction } from '../types/plantation';
+import { formatFriendlyErrorMessage } from '../utils/authValidation';
 import {
   formatIdr,
   formatMonthLabel,
@@ -8,29 +19,46 @@ import {
   getAvailableYears,
   paginateItems,
 } from '../utils/calculations';
+import { resolveCommitteeRole } from '../utils/coopAssets';
+import {
+  exportCoopOversightPdf,
+  exportCoopOversightXlsx,
+  type CommitteeSignatories,
+} from '../utils/exportReports';
 
 interface CoopOversightViewProps {
   viewerRole: 'anggota' | 'pengurus';
+  viewerUid?: string;
   isOnline?: boolean;
+  isCloudUser?: boolean;
   members: CoopMemberSummary[];
   transactions: DecryptedTransaction[];
   selectedMemberFilter: string;
   onSelectMemberFilter: (memberId: string) => void;
   onApproveMember?: (uid: string) => Promise<void>;
   onRejectMember?: (uid: string, reason?: string) => Promise<void>;
+  onDeleteMember?: (member: CoopMemberSummary) => Promise<void>;
+  signatories?: CommitteeSignatories;
 }
 
 type MemberSortBy = 'tbs' | 'profit' | 'name';
 
 export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
   viewerRole,
+  viewerUid,
   isOnline = true,
+  isCloudUser = true,
   members,
   transactions,
   selectedMemberFilter,
   onSelectMemberFilter,
   onApproveMember,
   onRejectMember,
+  onDeleteMember,
+  signatories = {
+    ketuaName: 'Ketua Koperasi',
+    bendaharaName: 'Bendahara Koperasi',
+  },
 }) => {
   const [periodYear, setPeriodYear] = useState('all');
   const [periodMonth, setPeriodMonth] = useState('all');
@@ -44,11 +72,24 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
   const [txPage, setTxPage] = useState(1);
   const [processingUid, setProcessingUid] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
+  const [deletingUid, setDeletingUid] = useState<string | null>(null);
+  const [memberActionError, setMemberActionError] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
 
   const pendingMembers = useMemo(
     () =>
       members
         .filter((m) => m.role === 'anggota' && m.approvalStatus === 'pending')
+        .sort((a, b) => (b.requestedAtIso ?? '').localeCompare(a.requestedAtIso ?? '')),
+    [members]
+  );
+
+  const rejectedMembers = useMemo(
+    () =>
+      members
+        .filter((m) => m.role === 'anggota' && m.approvalStatus === 'rejected')
         .sort((a, b) => (b.requestedAtIso ?? '').localeCompare(a.requestedAtIso ?? '')),
     [members]
   );
@@ -165,7 +206,8 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
       if (txSyncFilter === 'pending_sync' && t.syncState === 'synced') return false;
       if (txSearch.trim()) {
         const q = txSearch.toLowerCase();
-        const hay = `${t.payload.category} ${t.memberName} ${t.payload.blockName} ${t.payload.counterparty}`.toLowerCase();
+        const lineNames = (t.payload.lineItems || []).map((i) => i.productName).join(' ');
+        const hay = `${t.payload.category} ${t.payload.productName || ''} ${t.payload.itemQuantity || ''} ${lineNames} ${t.memberName} ${t.payload.blockName} ${t.payload.counterparty}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -204,15 +246,21 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
   const totalCoopTbs = memberStats.reduce((acc, s) => acc + s.tbsKg, 0);
   const totalCoopHa = activeMembers.reduce((acc, m) => acc + m.totalHectares, 0);
 
+  const cloudActionBlocked = isCloudUser && !isOnline;
+  const canDeleteMember = (m: CoopMemberSummary) =>
+    Boolean(onDeleteMember) && m.role === 'anggota' && m.uid !== viewerUid;
+
   const handleApproveClick = async (uid: string) => {
     if (!onApproveMember) return;
     setApprovalError(null);
+    setMemberActionError(null);
+    setConfirmDeleteUid(null);
     setProcessingUid(uid);
     try {
       await onApproveMember(uid);
     } catch (err) {
       setApprovalError(
-        err instanceof Error ? err.message : 'Gagal menyetujui permintaan akun.'
+        formatFriendlyErrorMessage(err, 'Gagal menyetujui permintaan akun.')
       );
     } finally {
       setProcessingUid(null);
@@ -222,15 +270,76 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
   const handleRejectClick = async (uid: string) => {
     if (!onRejectMember) return;
     setApprovalError(null);
+    setMemberActionError(null);
+    setConfirmDeleteUid(null);
     setProcessingUid(uid);
     try {
       await onRejectMember(uid);
     } catch (err) {
       setApprovalError(
-        err instanceof Error ? err.message : 'Gagal menolak permintaan akun.'
+        formatFriendlyErrorMessage(err, 'Gagal menolak permintaan akun.')
       );
     } finally {
       setProcessingUid(null);
+    }
+  };
+
+  const handleConfirmDelete = async (member: CoopMemberSummary) => {
+    if (!onDeleteMember) return;
+    setMemberActionError(null);
+    setApprovalError(null);
+    setDeletingUid(member.uid);
+    try {
+      await onDeleteMember(member);
+      setConfirmDeleteUid(null);
+    } catch (err) {
+      setMemberActionError(
+        formatFriendlyErrorMessage(err, 'Gagal menghapus akun anggota.')
+      );
+    } finally {
+      setDeletingUid(null);
+    }
+  };
+
+  const periodLabel =
+    periodMonth !== 'all'
+      ? formatMonthLabel(periodMonth)
+      : periodYear !== 'all'
+        ? `Tahun ${periodYear}`
+        : 'Semua Periode';
+
+  const handleExportCoopXlsx = async () => {
+    setExportError(null);
+    setExportingXlsx(true);
+    try {
+      await exportCoopOversightXlsx({
+        periodLabel,
+        members,
+        transactions: periodTransactions,
+        signatories,
+      });
+    } catch (err) {
+      setExportError(
+        formatFriendlyErrorMessage(err, 'Gagal mengunduh rekap Excel (.xlsx).')
+      );
+    } finally {
+      setExportingXlsx(false);
+    }
+  };
+
+  const handleExportCoopPdf = () => {
+    setExportError(null);
+    try {
+      exportCoopOversightPdf({
+        periodLabel,
+        members,
+        transactions: periodTransactions,
+        signatories,
+      });
+    } catch (err) {
+      setExportError(
+        formatFriendlyErrorMessage(err, 'Gagal membuat laporan PDF pengurus.')
+      );
     }
   };
 
@@ -253,65 +362,205 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
 
           {!isOnline && (
             <p className="text-sm font-medium text-amber-950 bg-amber-100/70 border border-amber-300 rounded-xl px-4 py-2.5">
-              HP/Komputer sedang offline. Sambungkan internet terlebih dahulu untuk menyetujui atau menolak akun baru.
+              HP/Komputer sedang offline. Sambungkan internet terlebih dahulu untuk menyetujui, menolak, atau menghapus akun baru.
             </p>
           )}
 
-          {approvalError && (
+          {(approvalError || memberActionError) && (
             <p role="alert" className="text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
-              {approvalError}
+              {approvalError ?? memberActionError}
             </p>
           )}
 
           <div className="divide-y divide-amber-200/70 bg-white border border-amber-200 rounded-xl overflow-hidden">
             {pendingMembers.map((m) => {
-              const isBusy = processingUid === m.uid;
+              const isBusy = processingUid === m.uid || deletingUid === m.uid;
+              const isConfirmingDelete = confirmDeleteUid === m.uid;
               return (
-                <div
-                  key={m.uid}
-                  className="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-                >
-                  <div>
-                    <p className="text-base font-bold text-[#11221B]">
-                      {m.displayName}{' '}
-                      <span className="font-mono font-normal text-sm text-slate-600">
-                        ({m.memberCode})
+                <div key={m.uid} className="p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div>
+                      <p className="text-base font-bold text-[#11221B]">
+                        {m.displayName}{' '}
+                        <span className="font-mono font-normal text-sm text-slate-600">
+                          ({m.memberCode})
+                        </span>
+                      </p>
+                      <p className="text-sm text-slate-700 mt-0.5">
+                        {m.totalHectares} Ha
+                        {m.village ? ` · ${m.village}` : ''}
+                        {m.phone ? ` · ${m.phone}` : ''}
+                        {m.requestedAtIso
+                          ? ` · Diajukan ${new Date(m.requestedAtIso).toLocaleString('id-ID', {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}`
+                          : ''}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy || cloudActionBlocked}
+                        onClick={() => handleRejectClick(m.uid)}
+                        className="h-11 px-4 rounded-xl border border-red-200 bg-white hover:bg-red-50 disabled:opacity-50 text-red-800 text-sm font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <XCircle className="w-4 h-4" />
+                        Tolak
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy || cloudActionBlocked}
+                        onClick={() => handleApproveClick(m.uid)}
+                        className="h-11 px-4 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1.5"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        {processingUid === m.uid ? 'Memproses...' : 'Setujui Akun'}
+                      </button>
+                      {canDeleteMember(m) && (
+                        <button
+                          type="button"
+                          disabled={isBusy || cloudActionBlocked}
+                          onClick={() => {
+                            setMemberActionError(null);
+                            setConfirmDeleteUid((prev) => (prev === m.uid ? null : m.uid));
+                          }}
+                          aria-label={`Hapus akun ${m.displayName}`}
+                          className="h-11 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-red-50 hover:text-red-800 hover:border-red-200 disabled:opacity-50 text-slate-700 text-sm font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isConfirmingDelete && (
+                    <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                      <span className="text-sm font-semibold text-red-900">
+                        Hapus permanen pendaftaran {m.displayName} ({m.memberCode}) beserta data blok kebunnya?
                       </span>
-                    </p>
-                    <p className="text-sm text-slate-700 mt-0.5">
-                      {m.totalHectares} Ha
-                      {m.village ? ` · ${m.village}` : ''}
-                      {m.phone ? ` · ${m.phone}` : ''}
-                      {m.requestedAtIso
-                        ? ` · Diajukan ${new Date(m.requestedAtIso).toLocaleString('id-ID', {
-                            day: '2-digit',
-                            month: 'short',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}`
-                        : ''}
-                    </p>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={deletingUid === m.uid}
+                          onClick={() => setConfirmDeleteUid(null)}
+                          className="h-10 px-4 rounded-xl bg-white border border-[#E2E6DF] text-sm font-semibold text-[#11221B]"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingUid === m.uid}
+                          onClick={() => handleConfirmDelete(m)}
+                          className="h-10 px-4 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-sm font-bold"
+                        >
+                          {deletingUid === m.uid ? 'Menghapus...' : 'Ya, Hapus'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Rejected Accounts Cleanup List */}
+      {rejectedMembers.length > 0 && (
+        <section className="bg-white border border-[#E2E6DF] rounded-2xl p-5 space-y-3">
+          <div>
+            <h2 className="text-base font-bold text-[#11221B]">
+              Pendaftaran Akun Ditolak ({rejectedMembers.length})
+            </h2>
+            <p className="text-sm text-slate-700 mt-0.5">
+              Akun yang ditolak dapat dihapus permanen bila salah mendaftar atau tidak lagi bergabung.
+            </p>
+          </div>
+
+          {memberActionError && pendingMembers.length === 0 && (
+            <p role="alert" className="text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
+              {memberActionError}
+            </p>
+          )}
+
+          <div className="divide-y divide-[#E2E6DF] border border-[#E2E6DF] rounded-xl overflow-hidden">
+            {rejectedMembers.map((m) => {
+              const isBusy = deletingUid === m.uid || processingUid === m.uid;
+              const isConfirmingDelete = confirmDeleteUid === m.uid;
+              return (
+                <div key={m.uid} className="p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-bold text-[#11221B]">
+                        {m.displayName}{' '}
+                        <span className="font-mono font-normal text-slate-600">
+                          ({m.memberCode})
+                        </span>
+                      </p>
+                      <p className="text-xs sm:text-sm text-slate-700 mt-0.5">
+                        {m.totalHectares} Ha
+                        {m.village ? ` · ${m.village}` : ''}
+                        {m.rejectionReason ? ` · ${m.rejectionReason}` : ''}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                      {onApproveMember && (
+                        <button
+                          type="button"
+                          disabled={isBusy || cloudActionBlocked}
+                          onClick={() => handleApproveClick(m.uid)}
+                          className="h-10 px-3.5 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          {processingUid === m.uid ? 'Memproses...' : 'Setujui Akun'}
+                        </button>
+                      )}
+                      {canDeleteMember(m) && (
+                        <button
+                          type="button"
+                          disabled={isBusy || cloudActionBlocked}
+                          onClick={() => {
+                            setMemberActionError(null);
+                            setConfirmDeleteUid((prev) => (prev === m.uid ? null : m.uid));
+                          }}
+                          className="h-10 px-3.5 rounded-xl border border-red-200 bg-white hover:bg-red-50 disabled:opacity-50 text-red-800 text-sm font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          Hapus Permanen
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isBusy || !isOnline}
-                      onClick={() => handleRejectClick(m.uid)}
-                      className="h-11 px-4 rounded-xl border border-red-200 bg-white hover:bg-red-50 disabled:opacity-50 text-red-800 text-sm font-semibold inline-flex items-center gap-1.5"
-                    >
-                      <XCircle className="w-4 h-4" />
-                      Tolak
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy || !isOnline}
-                      onClick={() => handleApproveClick(m.uid)}
-                      className="h-11 px-4 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1.5"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      {isBusy ? 'Memproses...' : 'Setujui Akun'}
-                    </button>
-                  </div>
+
+                  {isConfirmingDelete && (
+                    <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                      <span className="text-sm font-semibold text-red-900">
+                        Yakin hapus permanen akun {m.displayName} ({m.memberCode}) beserta data kebunnya?
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={deletingUid === m.uid}
+                          onClick={() => setConfirmDeleteUid(null)}
+                          className="h-10 px-4 rounded-xl bg-white border border-[#E2E6DF] text-sm font-semibold text-[#11221B]"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingUid === m.uid}
+                          onClick={() => handleConfirmDelete(m)}
+                          className="h-10 px-4 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-sm font-bold"
+                        >
+                          {deletingUid === m.uid ? 'Menghapus...' : 'Ya, Hapus Akun'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -321,15 +570,15 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
 
       {/* Admin Top Filter Bar */}
       <div className="bg-white border border-[#E2E6DF] rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-lg font-bold text-[#11221B]">
-            Panel Pengurus & Pemantauan Koperasi
+            Panel Pengurus &amp; Pemantauan Koperasi
           </h2>
           <p className="text-sm text-slate-700 mt-0.5">
-            Saring laporan berdasarkan tahun dan bulan agar data koperasi tetap rapi dan mudah diperiksa
+            Saring laporan tahun &amp; bulan agar data koperasi rapi dan mudah diperiksa
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap xl:flex-nowrap items-center gap-2 shrink-0">
           <label htmlFor="admin-year-filter" className="sr-only">
             Filter Tahun Koperasi
           </label>
@@ -375,13 +624,38 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
                 setPeriodMonth('all');
                 onSelectMemberFilter('all');
               }}
-              className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-[#F7F8F5] hover:bg-slate-100 text-sm font-semibold text-[#11221B]"
+              className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-[#F7F8F5] hover:bg-slate-100 text-sm font-semibold text-[#11221B] whitespace-nowrap"
             >
               Reset Filter
             </button>
           )}
+
+          <button
+            type="button"
+            disabled={exportingXlsx}
+            onClick={handleExportCoopXlsx}
+            className="h-10 px-3.5 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Download className="w-4 h-4 text-[#15803D]" />
+            {exportingXlsx ? 'Menyiapkan...' : 'Unduh XLSX'}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportCoopPdf}
+            className="h-10 px-3.5 rounded-xl bg-[#11221B] hover:bg-[#1D352B] text-white text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <FileText className="w-4 h-4" />
+            Cetak PDF
+          </button>
         </div>
       </div>
+
+      {exportError && (
+        <p role="alert" className="text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
+          {exportError}
+        </p>
+      )}
 
       {/* 4-Card Compact KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -555,6 +829,12 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
           </div>
         </div>
 
+        {memberActionError && pendingMembers.length === 0 && rejectedMembers.length === 0 && (
+          <p role="alert" className="mt-4 text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
+            {memberActionError}
+          </p>
+        )}
+
         <div className="mt-4 overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
@@ -565,50 +845,116 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
                 <th className="py-2.5 pr-3 font-semibold text-right">Uang Masuk</th>
                 <th className="py-2.5 pr-3 font-semibold text-right">Biaya Kebun</th>
                 <th className="py-2.5 pr-3 font-semibold text-right">Untung Bersih</th>
-                <th className="py-2.5 font-semibold text-right">Periksa</th>
+                <th className="py-2.5 font-semibold text-right">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E6DF] text-sm">
-              {paginatedMembers.items.map((row) => (
-                <tr
-                  key={row.member.uid}
-                  className={
-                    selectedMemberFilter === row.member.uid ? 'bg-emerald-50/40' : 'hover:bg-[#F7F8F5]/70'
-                  }
-                >
-                  <td className="py-3 pr-3">
-                    <p className="font-semibold text-[#11221B]">{row.member.displayName}</p>
-                    <p className="text-xs text-slate-700 font-mono">
-                      {row.member.memberCode} · {row.txCount} catatan
-                    </p>
-                  </td>
-                  <td className="py-3 pr-3 text-right font-mono tabular-nums text-sm text-slate-700">
-                    {row.member.totalHectares} Ha
-                  </td>
-                  <td className="py-3 pr-3 text-right font-mono tabular-nums">
-                    {formatNumber(row.tbsKg)} kg
-                  </td>
-                  <td className="py-3 pr-3 text-right font-mono tabular-nums text-[#15803D]">
-                    {formatIdr(row.income)}
-                  </td>
-                  <td className="py-3 pr-3 text-right font-mono tabular-nums text-[#C2410C]">
-                    {formatIdr(row.expense)}
-                  </td>
-                  <td className="py-3 pr-3 text-right font-mono font-bold tabular-nums text-[#11221B]">
-                    {formatIdr(row.netProfit)}
-                  </td>
-                  <td className="py-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => onSelectMemberFilter(row.member.uid)}
-                      className="inline-flex items-center gap-1.5 h-10 px-3 rounded-xl border border-[#E2E6DF] text-sm font-semibold text-[#11221B] hover:bg-white"
+              {paginatedMembers.items.map((row) => {
+                const deletable = canDeleteMember(row.member);
+                const isConfirmingDelete = confirmDeleteUid === row.member.uid;
+                const isDeletingThis = deletingUid === row.member.uid;
+                return (
+                  <React.Fragment key={row.member.uid}>
+                    <tr
+                      className={
+                        selectedMemberFilter === row.member.uid
+                          ? 'bg-emerald-50/40'
+                          : 'hover:bg-[#F7F8F5]/70'
+                      }
                     >
-                      <Eye className="w-4 h-4" />
-                      Pantau
-                    </button>
-                  </td>
-                </tr>
-              ))}
+                      <td className="py-3 pr-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-semibold text-[#11221B]">{row.member.displayName}</p>
+                          <span className="px-2 py-0.5 rounded-md bg-[#F2F4EF] text-[11px] font-semibold text-[#11221B]">
+                            {resolveCommitteeRole(row.member)}
+                          </span>
+                          {row.member.accessFrozen && (
+                            <span className="px-2 py-0.5 rounded-md bg-red-100 text-red-800 text-[11px] font-bold">
+                              Dibekukan
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-700 font-mono">
+                          {row.member.memberCode} · {row.txCount} catatan
+                        </p>
+                      </td>
+                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-sm text-slate-700">
+                        {Math.round((Number(row.member.totalHectares) || 0) * 100) / 100} Ha
+                      </td>
+                      <td className="py-3 pr-3 text-right font-mono tabular-nums">
+                        {formatNumber(row.tbsKg)} kg
+                      </td>
+                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-[#15803D]">
+                        {formatIdr(row.income)}
+                      </td>
+                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-[#C2410C]">
+                        {formatIdr(row.expense)}
+                      </td>
+                      <td className="py-3 pr-3 text-right font-mono font-bold tabular-nums text-[#11221B]">
+                        {formatIdr(row.netProfit)}
+                      </td>
+                      <td className="py-3 text-right">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onSelectMemberFilter(row.member.uid)}
+                            className="inline-flex items-center gap-1.5 h-10 px-3 rounded-xl border border-[#E2E6DF] text-sm font-semibold text-[#11221B] hover:bg-white"
+                          >
+                            <Eye className="w-4 h-4" />
+                            Pantau
+                          </button>
+                          {deletable && (
+                            <button
+                              type="button"
+                              disabled={deletingUid !== null || processingUid !== null || cloudActionBlocked}
+                              onClick={() => {
+                                setMemberActionError(null);
+                                setConfirmDeleteUid((prev) =>
+                                  prev === row.member.uid ? null : row.member.uid
+                                );
+                              }}
+                              aria-label={`Hapus akun ${row.member.displayName}`}
+                              className="inline-flex items-center gap-1.5 h-10 px-3 rounded-xl border border-[#E2E6DF] bg-white text-sm font-semibold text-slate-700 hover:bg-red-50 hover:text-red-800 hover:border-red-200 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                              Hapus
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                    {isConfirmingDelete && (
+                      <tr className="bg-red-50/70">
+                        <td colSpan={7} className="p-3.5">
+                          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                            <span className="text-sm font-semibold text-red-900">
+                              Yakin hapus permanen akun {row.member.displayName} ({row.member.memberCode}) beserta seluruh data kebun &amp; transaksinya?
+                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isDeletingThis}
+                                onClick={() => setConfirmDeleteUid(null)}
+                                className="h-10 px-4 rounded-xl bg-white border border-[#E2E6DF] text-sm font-semibold text-[#11221B]"
+                              >
+                                Batal
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isDeletingThis}
+                                onClick={() => handleConfirmDelete(row.member)}
+                                className="h-10 px-4 rounded-xl bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-sm font-bold"
+                              >
+                                {isDeletingThis ? 'Menghapus...' : 'Ya, Hapus Akun'}
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -704,11 +1050,15 @@ export const CoopOversightView: React.FC<CoopOversightViewProps> = ({
                 >
                   <div>
                     <p className="text-base font-semibold text-[#11221B]">
-                      {tx.payload.category} · {tx.memberName}
+                      {tx.payload.category}
+                      {tx.payload.productName ? ` · ${tx.payload.productName}` : ''}
+                      {' · '}
+                      {tx.memberName}
                     </p>
                     <p className="text-sm text-slate-700">
                       {tx.payload.dateIso} · {tx.payload.blockName} · {tx.payload.counterparty}
                       {tx.payload.tbsWeightKg ? ` · ${formatNumber(tx.payload.tbsWeightKg)} kg` : ''}
+                      {tx.payload.itemQuantity ? ` · ${tx.payload.itemQuantity}` : ''}
                     </p>
                     {tx.updatedAtIso && (
                       <p className="text-xs text-slate-600 mt-0.5">

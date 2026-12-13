@@ -1,17 +1,53 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Layers, Plus, Scale, TrendingUp } from 'lucide-react';
+import {
+  Bell,
+  BellRing,
+  CalendarClock,
+  CalendarPlus,
+  Check,
+  Layers,
+  Plus,
+  Scale,
+  Settings2,
+  Sprout,
+  TrendingUp,
+} from 'lucide-react';
 import type {
   BlockProfitabilitySummary,
+  HarvestBlock,
   HarvestBlockPayload,
   HarvestProfitabilityItem,
+  ScheduleMode,
 } from '../types/plantation';
+import { formatFriendlyErrorMessage } from '../utils/authValidation';
 import { formatIdr, formatNumber, paginateItems } from '../utils/calculations';
 import { PALM_VARIETY_GROUPS } from '../utils/palmVarieties';
+import {
+  collectCalendarEventsFromSummaries,
+  validateBlockScheduleInput,
+  type BlockScheduleSummary,
+  type BlockScheduleUpdateInput,
+  type CalendarScheduleEventInput,
+} from '../utils/schedules';
+import type { DeviceNotificationSupportStatus } from '../utils/deviceNotifications';
 
 interface HarvestProfitabilityViewProps {
   harvestItems: HarvestProfitabilityItem[];
   blockSummaries: BlockProfitabilitySummary[];
-  onCreateBlock?: (payload: HarvestBlockPayload) => Promise<void>;
+  scheduleBlocks?: HarvestBlock[];
+  scheduleSummaries?: BlockScheduleSummary[];
+  ownBlockIds?: Set<string>;
+  onCreateBlock?: (payload: HarvestBlockPayload) => Promise<HarvestBlock | void>;
+  onUpdateBlockSchedule?: (
+    block: HarvestBlock,
+    schedule: BlockScheduleUpdateInput
+  ) => Promise<void>;
+  onQuickRecordActivity?: (kind: 'harvest' | 'fertilizer', blockId: string) => void;
+  deviceNotifEnabled?: boolean;
+  deviceNotifPermission?: DeviceNotificationSupportStatus;
+  onToggleDeviceNotifications?: () => void;
+  onExportCalendarEvent?: (event: CalendarScheduleEventInput) => void;
+  onExportAllCalendarEvents?: () => void;
 }
 
 function formatCompactRp(value: number): string {
@@ -25,16 +61,35 @@ function formatCompactRp(value: number): string {
 export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> = ({
   harvestItems,
   blockSummaries,
+  scheduleBlocks = [],
+  scheduleSummaries = [],
+  ownBlockIds,
   onCreateBlock,
+  onUpdateBlockSchedule,
+  onQuickRecordActivity,
+  deviceNotifEnabled = false,
+  deviceNotifPermission = 'default',
+  onToggleDeviceNotifications,
+  onExportCalendarEvent,
+  onExportAllCalendarEvents,
 }) => {
   const [showAddBlock, setShowAddBlock] = useState(false);
   const [blockName, setBlockName] = useState('');
-  const [hectares, setHectares] = useState('2.0');
-  const [plantingYear, setPlantingYear] = useState('2018');
-  const [soilType, setSoilType] = useState<'Mineral' | 'Gambut' | 'Bukit'>('Mineral');
-  const [variety, setVariety] = useState('DxP PPKS 540');
+  const [hectares, setHectares] = useState('');
+  const [plantingYear, setPlantingYear] = useState('');
+  const [soilType, setSoilType] = useState<'' | 'Mineral' | 'Gambut' | 'Bukit'>('');
+  const [variety, setVariety] = useState('');
   const [isSavingBlock, setIsSavingBlock] = useState(false);
   const [blockError, setBlockError] = useState<string | null>(null);
+
+  // Schedule editor state per block (only pre-fills when a user has already saved custom days; never fake defaults)
+  const [editingScheduleBlockId, setEditingScheduleBlockId] = useState<string | null>(null);
+  const [harvestModeDraft, setHarvestModeDraft] = useState<ScheduleMode>('recommended');
+  const [harvestCustomDaysDraft, setHarvestCustomDaysDraft] = useState('');
+  const [fertilizerModeDraft, setFertilizerModeDraft] = useState<ScheduleMode>('recommended');
+  const [fertilizerCustomDaysDraft, setFertilizerCustomDaysDraft] = useState('');
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [isSavingSchedule, setIsSavingSchedule] = useState(false);
 
   // Filters & Pagination for multi-year scalability
   const [selectedYear, setSelectedYear] = useState('all');
@@ -125,6 +180,10 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
       setBlockError('Nama blok kebun minimal 2 karakter.');
       return;
     }
+    if (trimmedName.length > 100) {
+      setBlockError('Nama blok kebun maksimal 100 karakter.');
+      return;
+    }
     const ha = Number(hectares);
     if (!Number.isFinite(ha) || ha <= 0 || ha > 5000) {
       setBlockError('Luas kebun harus lebih dari 0 dan maksimal 5.000 Ha.');
@@ -133,6 +192,14 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
     const yearNum = Number(plantingYear);
     if (!Number.isInteger(yearNum) || yearNum < 1970 || yearNum > 2035) {
       setBlockError('Tahun tanam sawit harus antara 1970 hingga 2035.');
+      return;
+    }
+    if (!soilType) {
+      setBlockError('Pilih jenis lahan kebun terlebih dahulu.');
+      return;
+    }
+    if (!variety) {
+      setBlockError('Pilih jenis bibit sawit terlebih dahulu.');
       return;
     }
     setIsSavingBlock(true);
@@ -146,12 +213,91 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
         variety,
       });
       setBlockName('');
+      setHectares('');
+      setPlantingYear('');
+      setSoilType('');
+      setVariety('');
       setShowAddBlock(false);
     } catch (err) {
-      setBlockError(err instanceof Error ? err.message : 'Gagal menyimpan blok kebun.');
+      setBlockError(
+        formatFriendlyErrorMessage(
+          err,
+          'Gagal menyimpan blok kebun ke cloud karena izin akses.'
+        )
+      );
     } finally {
       setIsSavingBlock(false);
     }
+  };
+
+  const openScheduleEditor = (summary: BlockScheduleSummary) => {
+    if (editingScheduleBlockId === summary.blockId) {
+      setEditingScheduleBlockId(null);
+      setScheduleError(null);
+      return;
+    }
+    const blk = scheduleBlocks.find((b) => b.blockId === summary.blockId);
+    setScheduleError(null);
+    setEditingScheduleBlockId(summary.blockId);
+    setHarvestModeDraft(summary.harvest.mode);
+    setHarvestCustomDaysDraft(
+      blk?.payload.harvestScheduleMode === 'custom' && blk.payload.harvestIntervalDays
+        ? String(blk.payload.harvestIntervalDays)
+        : ''
+    );
+    setFertilizerModeDraft(summary.fertilizer.mode);
+    setFertilizerCustomDaysDraft(
+      blk?.payload.fertilizerScheduleMode === 'custom' && blk.payload.fertilizerIntervalDays
+        ? String(blk.payload.fertilizerIntervalDays)
+        : ''
+    );
+  };
+
+  const handleSaveSchedule = async (e: React.FormEvent, blockId: string) => {
+    e.preventDefault();
+    if (!onUpdateBlockSchedule) return;
+    const blk = scheduleBlocks.find((b) => b.blockId === blockId);
+    if (!blk) return;
+
+    setScheduleError(null);
+    const input: BlockScheduleUpdateInput = {
+      harvestScheduleMode: harvestModeDraft,
+      ...(harvestModeDraft === 'custom'
+        ? { harvestIntervalDays: Number(harvestCustomDaysDraft) }
+        : {}),
+      fertilizerScheduleMode: fertilizerModeDraft,
+      ...(fertilizerModeDraft === 'custom'
+        ? { fertilizerIntervalDays: Number(fertilizerCustomDaysDraft) }
+        : {}),
+    };
+
+    const err = validateBlockScheduleInput(input);
+    if (err) {
+      setScheduleError(err);
+      return;
+    }
+
+    setIsSavingSchedule(true);
+    try {
+      await onUpdateBlockSchedule(blk, input);
+      setEditingScheduleBlockId(null);
+    } catch (saveErr) {
+      setScheduleError(
+        formatFriendlyErrorMessage(
+          saveErr,
+          'Gagal menyimpan pengaturan jadwal blok.'
+        )
+      );
+    } finally {
+      setIsSavingSchedule(false);
+    }
+  };
+
+  const getStatusAccentClass = (urgency: 'overdue' | 'due_soon' | 'on_track' | 'no_history') => {
+    if (urgency === 'overdue') return 'text-red-800';
+    if (urgency === 'due_soon') return 'text-[#C2410C]';
+    if (urgency === 'on_track') return 'text-[#15803D]';
+    return 'text-slate-600';
   };
 
   return (
@@ -245,6 +391,406 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
           </p>
         </div>
       </div>
+
+      {/* Harvest Rotation & Semester Fertilization Schedule Reminders per Block */}
+      {scheduleSummaries.length > 0 && (
+        <section className="bg-white border border-[#E2E6DF] rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
+            <div>
+              <h3 className="text-lg font-semibold text-[#11221B] flex items-center gap-2">
+                <Bell className="w-5 h-5 text-[#15803D]" />
+                Pengingat Jadwal Panen &amp; Pemupukan per Blok
+              </h3>
+              <p className="text-sm text-slate-700 mt-0.5">
+                Dihitung otomatis dari transaksi panen TBS &amp; pupuk terakhir — pilih jadwal rekomendasi atau atur sendiri sesuai kondisi kebun
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onToggleDeviceNotifications && (
+                <button
+                  type="button"
+                  onClick={onToggleDeviceNotifications}
+                  className={`h-9 px-3 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap ${
+                    deviceNotifEnabled && deviceNotifPermission === 'granted'
+                      ? 'bg-[#EAF3EC] border-[#15803D] text-[#11221B]'
+                      : deviceNotifPermission === 'denied'
+                        ? 'bg-amber-50 border-amber-300 text-amber-900'
+                        : 'bg-white border-[#E2E6DF] hover:bg-slate-50 text-[#11221B]'
+                  }`}
+                >
+                  {deviceNotifEnabled && deviceNotifPermission === 'granted' ? (
+                    <BellRing className="w-4 h-4 text-[#15803D] shrink-0" />
+                  ) : (
+                    <Bell className="w-4 h-4 text-[#15803D] shrink-0" />
+                  )}
+                  {deviceNotifEnabled && deviceNotifPermission === 'granted'
+                    ? 'Notifikasi Layar Aktif'
+                    : deviceNotifPermission === 'denied'
+                      ? 'Notifikasi Diblokir Browser'
+                      : 'Aktifkan Notifikasi Layar'}
+                </button>
+              )}
+
+              {onExportAllCalendarEvents &&
+                collectCalendarEventsFromSummaries(scheduleSummaries).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onExportAllCalendarEvents}
+                    className="h-9 px-3 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5 transition whitespace-nowrap"
+                  >
+                    <CalendarPlus className="w-4 h-4 text-[#15803D] shrink-0" />
+                    Simpan Semua ke Kalender
+                  </button>
+                )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {scheduleSummaries.map((item) => {
+              const isEditing = editingScheduleBlockId === item.blockId;
+              const canEditThisBlock =
+                Boolean(onUpdateBlockSchedule) &&
+                scheduleBlocks.some((b) => b.blockId === item.blockId);
+              const canQuickRecordThisBlock =
+                Boolean(onQuickRecordActivity) &&
+                (!ownBlockIds || ownBlockIds.has(item.blockId));
+
+              return (
+                <div
+                  key={item.blockId}
+                  className="bg-white border border-[#E2E6DF] rounded-2xl p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-base font-bold text-[#11221B]">{item.blockName}</p>
+                      <p className="text-xs text-slate-700 mt-0.5">
+                        {item.hectares} Ha · Tanam {item.plantingYear} · Lahan {item.soilType}
+                      </p>
+                    </div>
+                    {canEditThisBlock && (
+                      <button
+                        type="button"
+                        onClick={() => openScheduleEditor(item)}
+                        className="h-9 px-3 rounded-lg border border-[#E2E6DF] bg-[#FAFBF8] hover:bg-slate-100 text-xs sm:text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5 shrink-0"
+                      >
+                        <Settings2 className="w-4 h-4 text-[#15803D]" />
+                        {isEditing ? 'Tutup Pengaturan' : 'Atur Jadwal'}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Harvest & Fertilizer Countdown 2-Column Hairline Split */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-0 sm:divide-x divide-[#E2E6DF] border-t border-[#E2E6DF] pt-3">
+                    {/* Harvest Rotation */}
+                    <div className="sm:pr-4 space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                        <span className="text-xs font-bold uppercase tracking-wide text-slate-600 inline-flex items-center gap-1 whitespace-nowrap">
+                          <CalendarClock className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                          Rotasi Panen
+                        </span>
+                        <span className="text-xs font-mono font-semibold text-slate-700 whitespace-nowrap">
+                          {item.harvest.mode === 'custom'
+                            ? `Mandiri · ${item.harvest.intervalDays} hr`
+                            : `Rekom. · ${item.harvest.intervalDays} hr`}
+                        </span>
+                      </div>
+                      <p className={`text-sm font-bold ${getStatusAccentClass(item.harvest.urgency)}`}>
+                        {item.harvest.statusLabel}
+                      </p>
+                      <p className="text-xs text-slate-700">
+                        {item.harvest.lastDateIso ? (
+                          <>
+                            Terakhir <span className="font-mono">{item.harvest.lastDateIso}</span> · Berikut{' '}
+                            <span className="font-mono font-semibold">{item.harvest.nextDueDateIso}</span>
+                          </>
+                        ) : (
+                          'Catat panen pertama agar hitungan mundur mulai berjalan.'
+                        )}
+                      </p>
+                      {(canQuickRecordThisBlock || (onExportCalendarEvent && item.harvest.nextDueDateIso)) && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {canQuickRecordThisBlock && (
+                            <button
+                              type="button"
+                              onClick={() => onQuickRecordActivity?.('harvest', item.blockId)}
+                              className="h-8 px-3 rounded-lg bg-[#EAF3EC] hover:bg-[#DCECE0] text-xs font-semibold text-[#14532D] transition whitespace-nowrap"
+                            >
+                              + Catat Panen
+                            </button>
+                          )}
+                          {onExportCalendarEvent && item.harvest.nextDueDateIso && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onExportCalendarEvent({
+                                  blockId: item.blockId,
+                                  blockName: item.blockName,
+                                  kind: 'harvest',
+                                  dueDateIso: item.harvest.nextDueDateIso!,
+                                  lastDateIso: item.harvest.lastDateIso,
+                                  intervalDays: item.harvest.intervalDays,
+                                  mode: item.harvest.mode,
+                                })
+                              }
+                              className="h-8 px-2.5 rounded-lg border border-[#E2E6DF] bg-white hover:bg-slate-50 text-xs font-semibold text-[#11221B] inline-flex items-center gap-1.5 transition whitespace-nowrap"
+                            >
+                              <CalendarPlus className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                              + Kalender HP
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Fertilizer Cycle */}
+                    <div className="pt-3 border-t border-[#E2E6DF] sm:pt-0 sm:border-t-0 sm:pl-4 space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                        <span className="text-xs font-bold uppercase tracking-wide text-slate-600 inline-flex items-center gap-1 whitespace-nowrap">
+                          <Sprout className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                          Pemupukan
+                        </span>
+                        <span className="text-xs font-mono font-semibold text-slate-700 whitespace-nowrap">
+                          {item.fertilizer.mode === 'custom'
+                            ? `Mandiri · ${item.fertilizer.intervalDays} hr`
+                            : `Rekom. · ${item.fertilizer.intervalDays} hr`}
+                        </span>
+                      </div>
+                      <p className={`text-sm font-bold ${getStatusAccentClass(item.fertilizer.urgency)}`}>
+                        {item.fertilizer.statusLabel}
+                      </p>
+                      <p className="text-xs text-slate-700">
+                        {item.fertilizer.lastDateIso ? (
+                          <>
+                            Terakhir <span className="font-mono">{item.fertilizer.lastDateIso}</span> · Berikut{' '}
+                            <span className="font-mono font-semibold">{item.fertilizer.nextDueDateIso}</span>
+                          </>
+                        ) : (
+                          'Catat pembelian/aplikasi pupuk agar jadwal semester terpantau.'
+                        )}
+                      </p>
+                      {(canQuickRecordThisBlock || (onExportCalendarEvent && item.fertilizer.nextDueDateIso)) && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {canQuickRecordThisBlock && (
+                            <button
+                              type="button"
+                              onClick={() => onQuickRecordActivity?.('fertilizer', item.blockId)}
+                              className="h-8 px-3 rounded-lg bg-[#EAF3EC] hover:bg-[#DCECE0] text-xs font-semibold text-[#14532D] transition whitespace-nowrap"
+                            >
+                              + Catat Pupuk
+                            </button>
+                          )}
+                          {onExportCalendarEvent && item.fertilizer.nextDueDateIso && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onExportCalendarEvent({
+                                  blockId: item.blockId,
+                                  blockName: item.blockName,
+                                  kind: 'fertilizer',
+                                  dueDateIso: item.fertilizer.nextDueDateIso!,
+                                  lastDateIso: item.fertilizer.lastDateIso,
+                                  intervalDays: item.fertilizer.intervalDays,
+                                  mode: item.fertilizer.mode,
+                                })
+                              }
+                              className="h-8 px-2.5 rounded-lg border border-[#E2E6DF] bg-white hover:bg-slate-50 text-xs font-semibold text-[#11221B] inline-flex items-center gap-1.5 transition whitespace-nowrap"
+                            >
+                              <CalendarPlus className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                              + Kalender HP
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Inline 2-Choice Schedule Configurator */}
+                  {isEditing && (
+                    <form
+                      onSubmit={(e) => handleSaveSchedule(e, item.blockId)}
+                      noValidate
+                      className="pt-3 border-t border-[#E2E6DF] space-y-4"
+                    >
+                      {/* Choice 1: Harvest Schedule Mode */}
+                      <div className="space-y-2">
+                        <p className="text-sm font-bold text-[#11221B]">
+                          Pilihan Jadwal Rotasi Panen TBS
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHarvestModeDraft('recommended');
+                              setScheduleError(null);
+                            }}
+                            aria-pressed={harvestModeDraft === 'recommended'}
+                            className={`text-left p-3 rounded-xl border transition ${
+                              harvestModeDraft === 'recommended'
+                                ? 'border-[#15803D] bg-emerald-50/70'
+                                : 'border-[#E2E6DF] bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <p className="text-sm font-bold text-[#11221B]">
+                              Jadwal Direkomendasikan ({item.harvest.recommendedDays} hari)
+                            </p>
+                            <p className="text-xs text-slate-700 mt-0.5">
+                              {item.harvest.recommendedReason}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHarvestModeDraft('custom');
+                              setScheduleError(null);
+                            }}
+                            aria-pressed={harvestModeDraft === 'custom'}
+                            className={`text-left p-3 rounded-xl border transition ${
+                              harvestModeDraft === 'custom'
+                                ? 'border-[#15803D] bg-emerald-50/70'
+                                : 'border-[#E2E6DF] bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <p className="text-sm font-bold text-[#11221B]">
+                              Input Jadwal Sendiri
+                            </p>
+                            <p className="text-xs text-slate-700 mt-0.5">
+                              Tentukan jeda hari panen sesuai kebiasaan kebun Anda (3–60 hari)
+                            </p>
+                          </button>
+                        </div>
+
+                        {harvestModeDraft === 'custom' && (
+                          <div>
+                            <label
+                              htmlFor={`custom-harvest-${item.blockId}`}
+                              className="block text-xs font-semibold text-[#11221B] mb-1"
+                            >
+                              Jeda Rotasi Panen (Hari)
+                            </label>
+                            <input
+                              id={`custom-harvest-${item.blockId}`}
+                              type="number"
+                              min={3}
+                              max={60}
+                              inputMode="numeric"
+                              value={harvestCustomDaysDraft}
+                              onChange={(e) => setHarvestCustomDaysDraft(e.target.value)}
+                              placeholder="Contoh: 12"
+                              required
+                              className="w-full h-11 px-3.5 rounded-xl border border-[#E2E6DF] text-base font-mono tabular-nums focus:outline-none focus:border-[#15803D]"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Choice 2: Fertilizer Schedule Mode */}
+                      <div className="pt-3 border-t border-[#E2E6DF] space-y-2">
+                        <p className="text-sm font-bold text-[#11221B]">
+                          Pilihan Jadwal Pemupukan
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFertilizerModeDraft('recommended');
+                              setScheduleError(null);
+                            }}
+                            aria-pressed={fertilizerModeDraft === 'recommended'}
+                            className={`text-left p-3 rounded-xl border transition ${
+                              fertilizerModeDraft === 'recommended'
+                                ? 'border-[#15803D] bg-emerald-50/70'
+                                : 'border-[#E2E6DF] bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <p className="text-sm font-bold text-[#11221B]">
+                              Jadwal Direkomendasikan ({item.fertilizer.recommendedDays} hari)
+                            </p>
+                            <p className="text-xs text-slate-700 mt-0.5">
+                              {item.fertilizer.recommendedReason}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFertilizerModeDraft('custom');
+                              setScheduleError(null);
+                            }}
+                            aria-pressed={fertilizerModeDraft === 'custom'}
+                            className={`text-left p-3 rounded-xl border transition ${
+                              fertilizerModeDraft === 'custom'
+                                ? 'border-[#15803D] bg-emerald-50/70'
+                                : 'border-[#E2E6DF] bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <p className="text-sm font-bold text-[#11221B]">
+                              Input Jadwal Sendiri
+                            </p>
+                            <p className="text-xs text-slate-700 mt-0.5">
+                              Tentukan jeda hari pemupukan sendiri (14–365 hari)
+                            </p>
+                          </button>
+                        </div>
+
+                        {fertilizerModeDraft === 'custom' && (
+                          <div>
+                            <label
+                              htmlFor={`custom-fertilizer-${item.blockId}`}
+                              className="block text-xs font-semibold text-[#11221B] mb-1"
+                            >
+                              Jeda Pemupukan (Hari)
+                            </label>
+                            <input
+                              id={`custom-fertilizer-${item.blockId}`}
+                              type="number"
+                              min={14}
+                              max={365}
+                              inputMode="numeric"
+                              value={fertilizerCustomDaysDraft}
+                              onChange={(e) => setFertilizerCustomDaysDraft(e.target.value)}
+                              placeholder="Contoh: 180"
+                              required
+                              className="w-full h-11 px-3.5 rounded-xl border border-[#E2E6DF] text-base font-mono tabular-nums focus:outline-none focus:border-[#15803D]"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {scheduleError && (
+                        <p role="alert" className="text-xs sm:text-sm font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                          {scheduleError}
+                        </p>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isSavingSchedule}
+                          onClick={() => {
+                            setEditingScheduleBlockId(null);
+                            setScheduleError(null);
+                          }}
+                          className="h-10 px-4 rounded-xl border border-[#E2E6DF] bg-white text-sm font-semibold text-slate-700"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={isSavingSchedule}
+                          className="h-10 px-4 rounded-xl bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-1.5"
+                        >
+                          <Check className="w-4 h-4" />
+                          {isSavingSchedule ? 'Menyimpan...' : 'Simpan Jadwal Blok'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Harvest Profit Trend Chart (Latest 10 Filtered Harvests) */}
       {harvestTrendSeries.length > 0 && (
@@ -452,6 +998,7 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
         {showAddBlock && onCreateBlock && (
           <form
             onSubmit={handleAddBlock}
+            noValidate
             className="mt-4 pt-4 border-t border-[#E2E6DF] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
           >
             <div>
@@ -463,7 +1010,7 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
                 type="text"
                 value={blockName}
                 onChange={(e) => setBlockName(e.target.value)}
-                placeholder="Blok C3 · Plasma"
+                placeholder="Contoh: Blok C3 · Plasma"
                 required
                 className="w-full h-11 px-3 rounded-xl border border-[#E2E6DF] text-sm"
               />
@@ -479,21 +1026,26 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
                 min="0.1"
                 value={hectares}
                 onChange={(e) => setHectares(e.target.value)}
+                placeholder="Contoh: 2.0"
                 required
                 className="w-full h-11 px-3 rounded-xl border border-[#E2E6DF] text-sm font-mono"
               />
             </div>
             <div>
               <label htmlFor="new-blk-soil" className="block text-sm font-semibold text-[#11221B] mb-1">
-                Lahan & Tahun Tanam
+                Lahan &amp; Tahun Tanam
               </label>
               <div className="flex gap-2">
                 <select
                   id="new-blk-soil"
                   value={soilType}
-                  onChange={(e) => setSoilType(e.target.value as 'Mineral' | 'Gambut' | 'Bukit')}
+                  onChange={(e) =>
+                    setSoilType(e.target.value as '' | 'Mineral' | 'Gambut' | 'Bukit')
+                  }
+                  required
                   className="h-11 px-2.5 rounded-xl border border-[#E2E6DF] text-sm bg-white"
                 >
+                  <option value="">-- Lahan --</option>
                   <option value="Mineral">Mineral</option>
                   <option value="Gambut">Gambut</option>
                   <option value="Bukit">Bukit</option>
@@ -505,7 +1057,9 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
                   aria-label="Tahun tanam sawit"
                   value={plantingYear}
                   onChange={(e) => setPlantingYear(e.target.value)}
-                  className="w-24 h-11 px-2.5 rounded-xl border border-[#E2E6DF] text-sm font-mono"
+                  placeholder="Contoh: 2018"
+                  required
+                  className="w-28 h-11 px-2.5 rounded-xl border border-[#E2E6DF] text-sm font-mono"
                 />
               </div>
             </div>
@@ -517,8 +1071,10 @@ export const HarvestProfitabilityView: React.FC<HarvestProfitabilityViewProps> =
                 id="new-blk-variety"
                 value={variety}
                 onChange={(e) => setVariety(e.target.value)}
+                required
                 className="w-full h-11 px-2.5 rounded-xl border border-[#E2E6DF] text-sm bg-white"
               >
+                <option value="">-- Pilih Bibit --</option>
                 {PALM_VARIETY_GROUPS.map((group) => (
                   <optgroup key={group.producer} label={group.producer}>
                     {group.varieties.map((v) => (

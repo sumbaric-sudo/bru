@@ -2,23 +2,33 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
   BarChart3,
+  Bell,
+  BellRing,
+  Building2,
+  CalendarPlus,
   FileText,
   Home,
   Lock,
   LogOut,
+  MapPin,
   Pencil,
   Plus,
   RefreshCw,
   Shield,
+  ShieldAlert,
   Trash2,
+  User,
   Users,
   WifiOff,
 } from 'lucide-react';
 import { auth, googleProvider, testConnection } from './lib/firebase';
 import type {
+  ApprovalStatus,
   CloudAuthUser,
+  CoopAssetItem,
   CoopMemberSummary,
   DecryptedTransaction,
+  ExpenseCategory,
   FarmerRegistrationInput,
   HarvestBlock,
   HarvestBlockPayload,
@@ -30,6 +40,7 @@ import type {
 import {
   analyzeHarvestProfitability,
   buildYearlyCashflowSeries,
+  filterTransactionsByBlock,
   filterTransactionsByRole,
   formatIdr,
   formatMonthLabel,
@@ -40,10 +51,39 @@ import {
   summarizeBlockProfitability,
 } from './utils/calculations';
 import {
+  collectCalendarEventsFromSummaries,
+  computeBlockSchedules,
+  downloadScheduleCalendarIcs,
+  extractActionableScheduleAlerts,
+  getLocalTodayIso,
+  type BlockScheduleUpdateInput,
+  type CalendarScheduleEventInput,
+} from './utils/schedules';
+import {
+  dispatchDeviceNotification,
+  filterUnsentDailyNotifications,
+  formatAlertNotificationCopy,
+  getDeviceNotificationPermissionStatus,
+  readDeviceNotificationEnabled,
+  readSentNotificationsRecord,
+  writeDeviceNotificationEnabled,
+  writeSentNotificationsRecord,
+  type DeviceNotificationSupportStatus,
+} from './utils/deviceNotifications';
+import { isSecurityLockEnabled } from './utils/crypto';
+import { formatFriendlyErrorMessage } from './utils/authValidation';
+import {
   loadSecurityLockConfig,
   saveSecurityLockConfig,
 } from './utils/offlineDb';
 import { DEFAULT_COOP_NAME, DEMO_MEMBERS } from './utils/seedData';
+import {
+  canAccessCoopAssets,
+  resolveCommitteeRole,
+  resolveCommitteeSignatories,
+  type CoopAssetFormInput,
+  type MemberDuesUpdateInput,
+} from './utils/coopAssets';
 import {
   approveCoopMember,
   cancelPendingCloudRegistration,
@@ -51,17 +91,27 @@ import {
   countPendingDeletes,
   createEncryptedBlock,
   createEncryptedTransaction,
+  deleteCoopAsset,
+  deleteCoopMember,
+  deleteEncryptedBlockRecord,
   ensureCloudUserProfile,
+  fetchCloudUserProfileFresh,
+  loadCoopAssets,
   loadLocalDemoProfiles,
   loadVaultData,
   registerCloudFarmerAccount,
   rejectCoopMember,
   removeEncryptedTransaction,
+  saveCoopAsset,
   saveLocalFarmerProfile,
   subscribeAdminPendingMembers,
   subscribeCloudUserApproval,
   syncPendingTransactions,
+  updateBlockSchedule,
   updateEncryptedTransaction,
+  updateFarmerIdentityOnly,
+  updateFarmerProfileAndBlock,
+  updateMemberCommitteeAndDues,
 } from './utils/vaultService';
 
 const ACTIVE_LOCAL_DEMO_KEY = 'sawitkas_active_demo_uid';
@@ -79,16 +129,18 @@ function formatEditTimestamp(iso: string): string {
 }
 import { AuthPortal } from './components/AuthPortal';
 import { CashflowChart } from './components/CashflowChart';
+import { CoopAssetsView } from './components/CoopAssetsView';
 import { CoopOversightView } from './components/CoopOversightView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HarvestProfitabilityView } from './components/HarvestProfitabilityView';
 import { LockScreen } from './components/LockScreen';
 import { MonthlyReportView } from './components/MonthlyReportView';
+import { ProfileEditModal } from './components/ProfileEditModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SecurityAndRoadmapView } from './components/SecurityAndRoadmapView';
 import { TransactionModal } from './components/TransactionModal';
 
-type NavTab = 'ringkasan' | 'laporan' | 'profitabilitas' | 'pengurus' | 'keamanan';
+type NavTab = 'ringkasan' | 'laporan' | 'profitabilitas' | 'pengurus' | 'aset' | 'keamanan';
 
 function SawitKasWorkspace() {
   const [authReady, setAuthReady] = useState(false);
@@ -99,6 +151,7 @@ function SawitKasWorkspace() {
   const [activeUser, setActiveUser] = useState<CoopMemberSummary | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isLoadingAuth, setIsLoadingAuth] = useState(false);
+  const [isCheckingPendingCloud, setIsCheckingPendingCloud] = useState(false);
 
   // Connectivity & Offline auto-sync state
   const [browserOnline, setBrowserOnline] = useState(
@@ -121,11 +174,13 @@ function SawitKasWorkspace() {
     autoLockMinutes: 5,
   });
   const [isLocked, setIsLocked] = useState(false);
+  const [lockResolvedUid, setLockResolvedUid] = useState<string | null>(null);
 
   // Domain Data State
   const [transactions, setTransactions] = useState<DecryptedTransaction[]>([]);
   const [blocks, setBlocks] = useState<HarvestBlock[]>([]);
   const [members, setMembers] = useState<CoopMemberSummary[]>([]);
+  const [coopAssets, setCoopAssets] = useState<CoopAssetItem[]>([]);
   const [isLoadingData, setIsLoadingData] = useState(false);
 
   // Navigation & Filters
@@ -137,7 +192,17 @@ function SawitKasWorkspace() {
   const [ledgerPage, setLedgerPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedMemberFilter, setSelectedMemberFilter] = useState('all');
+  const [selectedBlockFilter, setSelectedBlockFilter] = useState('all');
   const [isTxModalOpen, setIsTxModalOpen] = useState(false);
+  const [txModalPreset, setTxModalPreset] = useState<{
+    txType: TransactionType;
+    blockId?: string;
+    expenseCategory?: ExpenseCategory;
+  } | null>(null);
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [profileInitialMode, setProfileInitialMode] = useState<'edit' | 'add_block'>('edit');
+  const [returnToTxAfterAddBlock, setReturnToTxAfterAddBlock] =
+    useState<TransactionType | null>(null);
   const [editingTransaction, setEditingTransaction] = useState<DecryptedTransaction | null>(null);
   const [confirmDeleteTxId, setConfirmDeleteTxId] = useState<string | null>(null);
   const [largeTextMode, setLargeTextMode] = useState(() => {
@@ -148,6 +213,9 @@ function SawitKasWorkspace() {
     }
   });
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+  const [deviceNotifPermission, setDeviceNotifPermission] =
+    useState<DeviceNotificationSupportStatus>(() => getDeviceNotificationPermissionStatus());
+  const [deviceNotifEnabled, setDeviceNotifEnabled] = useState(false);
 
   // Sync senior large text mode class on root HTML element
   useEffect(() => {
@@ -159,16 +227,49 @@ function SawitKasWorkspace() {
     }
   }, [largeTextMode]);
 
-  // Startup connection test & security config load
+  const skipNextAutoRestoreRef = useRef(false);
+  const manualSignInRef = useRef(false);
+
+  // Startup connection test & user-scoped security lock config sync
   useEffect(() => {
     testConnection();
-    loadSecurityLockConfig().then((cfg) => {
-      setSecurityConfig(cfg);
-      if (cfg.pinEnabled) {
-        setIsLocked(true);
-      }
-    });
   }, []);
+
+  useEffect(() => {
+    if (!activeUser?.uid) {
+      setIsLocked(false);
+      setLockResolvedUid(null);
+      setSecurityConfig({
+        pinEnabled: false,
+        biometricEnabled: false,
+        autoLockMinutes: 5,
+      });
+      return;
+    }
+    const uid = activeUser.uid;
+    let cancelled = false;
+    const isInitialSessionRestore = !manualSignInRef.current;
+    manualSignInRef.current = false;
+
+    loadSecurityLockConfig(uid)
+      .then((cfg) => {
+        if (cancelled) return;
+        setSecurityConfig(cfg);
+        if (isInitialSessionRestore && isSecurityLockEnabled(cfg)) {
+          setIsLocked(true);
+        }
+        setLockResolvedUid(uid);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLockResolvedUid(uid);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUser?.uid]);
 
   // Browser online/offline event listeners
   useEffect(() => {
@@ -182,29 +283,87 @@ function SawitKasWorkspace() {
     };
   }, []);
 
-  // Inactivity auto-lock timer when PIN is enabled
+  const hasSecurityLock = isSecurityLockEnabled(securityConfig);
+
+  // Inactivity auto-lock timer when PIN or Biometric lock is enabled (survives mobile background/sleep via timestamp check)
   useEffect(() => {
     const lockMinutes = securityConfig.autoLockMinutes ?? 5;
-    if (!activeUser || !securityConfig.pinEnabled || isLocked || lockMinutes <= 0) {
+    if (!activeUser || !hasSecurityLock || isLocked || lockMinutes <= 0) {
       return;
     }
     const timeoutMs = lockMinutes * 60 * 1000;
+    let lastActiveAt = Date.now();
     let timerId = window.setTimeout(() => setIsLocked(true), timeoutMs);
+
     const resetTimer = () => {
+      lastActiveAt = Date.now();
       window.clearTimeout(timerId);
       timerId = window.setTimeout(() => setIsLocked(true), timeoutMs);
     };
+
+    const checkElapsedOnResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastActiveAt >= timeoutMs) {
+        setIsLocked(true);
+      } else {
+        window.clearTimeout(timerId);
+        timerId = window.setTimeout(
+          () => setIsLocked(true),
+          Math.max(1000, timeoutMs - (Date.now() - lastActiveAt))
+        );
+      }
+    };
+
     const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'touchstart', 'scroll'];
     for (const ev of events) {
       window.addEventListener(ev, resetTimer, { passive: true });
     }
+    document.addEventListener('visibilitychange', checkElapsedOnResume);
+    window.addEventListener('focus', checkElapsedOnResume);
     return () => {
       window.clearTimeout(timerId);
       for (const ev of events) {
         window.removeEventListener(ev, resetTimer);
       }
+      document.removeEventListener('visibilitychange', checkElapsedOnResume);
+      window.removeEventListener('focus', checkElapsedOnResume);
     };
-  }, [activeUser, securityConfig.pinEnabled, securityConfig.autoLockMinutes, isLocked]);
+  }, [activeUser, hasSecurityLock, securityConfig.autoLockMinutes, isLocked]);
+
+  const exitRejectedOrDeletedCloudSession = useCallback(
+    async (reasonMessage: string) => {
+      skipNextAutoRestoreRef.current = true;
+      manualSignInRef.current = false;
+      try {
+        localStorage.removeItem(ACTIVE_LOCAL_DEMO_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      await signOut(auth).catch(() => {});
+      setCloudAuthUser(null);
+      setCloudOnboardingNeeded(false);
+      setPendingCloudMember(null);
+      setActiveUser(null);
+      setIsCloudUser(false);
+      setTransactions([]);
+      setBlocks([]);
+      setMembers([]);
+      setCoopAssets([]);
+      setSyncStats({
+        pendingCount: 0,
+        lastSyncedIso: null,
+        isSyncing: false,
+        lastError: null,
+      });
+      setIsLocked(false);
+      setIsTxModalOpen(false);
+      setTxModalPreset(null);
+      setIsProfileModalOpen(false);
+      setEditingTransaction(null);
+      setAuthError(reasonMessage);
+    },
+    []
+  );
 
   // Firebase Auth state, Firestore profile lookup, local demo restore & ?autostart=1 support
   useEffect(() => {
@@ -213,6 +372,10 @@ function SawitKasWorkspace() {
     let mounted = true;
 
     const restoreLocalDemoSession = async () => {
+      if (skipNextAutoRestoreRef.current) {
+        skipNextAutoRestoreRef.current = false;
+        return;
+      }
       try {
         const savedUid = localStorage.getItem(ACTIVE_LOCAL_DEMO_KEY);
         if (savedUid) {
@@ -237,6 +400,12 @@ function SawitKasWorkspace() {
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
+        skipNextAutoRestoreRef.current = false;
+        try {
+          localStorage.removeItem(ACTIVE_LOCAL_DEMO_KEY);
+        } catch {
+          // Ignore storage errors
+        }
         setIsLoadingAuth(true);
         setAuthError(null);
         const userInfo: CloudAuthUser = {
@@ -259,7 +428,12 @@ function SawitKasWorkspace() {
             setActiveUser(null);
             setPendingCloudMember(null);
             setCloudOnboardingNeeded(true);
-          } else if (profile.approvalStatus === 'pending' || profile.approvalStatus === 'rejected') {
+          } else if (profile.approvalStatus === 'rejected') {
+            const msg = profile.rejectionReason
+              ? `Pendaftaran akun Anda tidak disetujui: ${profile.rejectionReason} Silakan masuk kembali dengan akun Google.`
+              : 'Pendaftaran akun Anda tidak disetujui oleh Admin / Owner Koperasi. Silakan masuk kembali dengan akun Google.';
+            await exitRejectedOrDeletedCloudSession(msg);
+          } else if (profile.approvalStatus === 'pending') {
             setActiveUser(null);
             setCloudOnboardingNeeded(false);
             setPendingCloudMember(profile);
@@ -270,11 +444,12 @@ function SawitKasWorkspace() {
           }
         } catch (err) {
           if (mounted) {
-            const rawMsg = err instanceof Error ? err.message : '';
-            const cleanErr = rawMsg.trim().startsWith('{')
-              ? 'Gagal memuat profil cloud karena izin akses atau koneksi Firebase.'
-              : rawMsg || 'Gagal memuat profil cloud.';
-            setAuthError(cleanErr);
+            setAuthError(
+              formatFriendlyErrorMessage(
+                err,
+                'Gagal memuat profil cloud karena izin akses atau koneksi Firebase.'
+              )
+            );
           }
         } finally {
           if (mounted) {
@@ -300,7 +475,7 @@ function SawitKasWorkspace() {
       mounted = false;
       unsubscribe();
     };
-  }, []);
+  }, [exitRejectedOrDeletedCloudSession]);
 
   const vaultReqSeqRef = useRef(0);
 
@@ -309,15 +484,21 @@ function SawitKasWorkspace() {
     const reqId = ++vaultReqSeqRef.current;
     setIsLoadingData(true);
     try {
-      const [result, pendingDeleteCount, pendingBlockCount] = await Promise.all([
-        loadVaultData(activeUser, isCloudUser, isOnline),
-        countPendingDeletes(),
-        countPendingBlocks(),
-      ]);
+      const includeCoopAssets = canAccessCoopAssets(activeUser);
+      const [result, pendingDeleteCount, pendingBlockCount, loadedAssets] =
+        await Promise.all([
+          loadVaultData(activeUser, isCloudUser, isOnline),
+          countPendingDeletes(),
+          countPendingBlocks(),
+          includeCoopAssets
+            ? loadCoopAssets(isCloudUser, isOnline)
+            : Promise.resolve<CoopAssetItem[]>([]),
+        ]);
       if (vaultReqSeqRef.current !== reqId) return;
       setTransactions(result.transactions);
       setBlocks(result.blocks);
       setMembers(result.members);
+      setCoopAssets(loadedAssets);
       const pending =
         result.transactions.filter((t) => t.syncState !== 'synced').length +
         pendingDeleteCount +
@@ -334,6 +515,11 @@ function SawitKasWorkspace() {
     }
   }, [activeUser, isCloudUser, isOnline]);
 
+  const refreshVaultRef = useRef(refreshVault);
+  refreshVaultRef.current = refreshVault;
+  const activeUserRef = useRef(activeUser);
+  activeUserRef.current = activeUser;
+
   useEffect(() => {
     if (activeUser) {
       refreshVault();
@@ -342,66 +528,278 @@ function SawitKasWorkspace() {
     }
   }, [activeUser, refreshVault]);
 
-  // Real-time Firestore listener for waiting farmers & Admin pending member queue
-  useEffect(() => {
-    if (!isOnline) return undefined;
+  const pendingMemberUid = pendingCloudMember?.uid ?? null;
+  const cloudUid = cloudAuthUser?.uid ?? null;
+  const activeUid = activeUser?.uid ?? null;
+  const activeRole = activeUser?.role ?? null;
 
-    if (!activeUser && cloudAuthUser && pendingCloudMember && !cloudOnboardingNeeded) {
-      const unsubFarmer = subscribeCloudUserApproval(cloudAuthUser.uid, (updated) => {
-        if (!updated) {
-          setPendingCloudMember(null);
-          setCloudOnboardingNeeded(true);
-          return;
-        }
-        if (updated.approvalStatus === 'approved') {
-          setPendingCloudMember(null);
-          setCloudOnboardingNeeded(false);
-          setSelectedMemberFilter('all');
-          setActiveTab('ringkasan');
-          setActiveUser(updated);
-          setBannerNotice(
-            `Akun Anda telah disetujui Admin! Selamat datang, ${updated.displayName} (${updated.memberCode}).`
-          );
-          return;
-        }
-        setPendingCloudMember(updated);
-      });
-      return () => unsubFarmer();
+  const promotePendingMemberToActive = useCallback((finalProfile: CoopMemberSummary) => {
+    manualSignInRef.current = true;
+    setPendingCloudMember(null);
+    setCloudOnboardingNeeded(false);
+    setSelectedMemberFilter('all');
+    setTxTypeFilter('all');
+    setLedgerYearFilter('all');
+    setSearchQuery('');
+    setActiveTab('ringkasan');
+    setActiveUser(finalProfile);
+    setBannerNotice(
+      `Akun Anda telah disetujui Admin! Selamat datang, ${finalProfile.displayName} (${finalProfile.memberCode}).`
+    );
+  }, []);
+
+  // Real-time auto-sync approval listener for waiting farmers (no manual page refresh needed)
+  useEffect(() => {
+    if (!isOnline || activeUid || !cloudUid || !pendingMemberUid || cloudOnboardingNeeded) {
+      return undefined;
     }
 
-    if (activeUser?.role === 'pengurus' && isCloudUser) {
+    let settled = false;
+    let unsubFarmer: (() => void) | null = null;
+    let retryTimer: number | null = null;
+    let inFlightCheck = false;
+
+    const processApprovalStatus = async (updated: CoopMemberSummary | null) => {
+      if (settled) return;
+      if (!updated) {
+        settled = true;
+        await exitRejectedOrDeletedCloudSession(
+          'Permintaan akun Anda tidak disetujui atau telah dihapus oleh Admin / Owner Koperasi. Silakan masuk kembali dengan akun Google.'
+        );
+        return;
+      }
+      if (updated.approvalStatus === 'rejected') {
+        settled = true;
+        const msg = updated.rejectionReason
+          ? `Pendaftaran akun Anda tidak disetujui: ${updated.rejectionReason} Silakan masuk kembali dengan akun Google.`
+          : 'Pendaftaran akun Anda tidak disetujui oleh Admin / Owner Koperasi. Silakan masuk kembali dengan akun Google.';
+        await exitRejectedOrDeletedCloudSession(msg);
+        return;
+      }
+      if (updated.approvalStatus === 'approved') {
+        settled = true;
+        const enriched = await fetchCloudUserProfileFresh(cloudUid).catch(() => updated);
+        const finalProfile = enriched ?? updated;
+        promotePendingMemberToActive(finalProfile);
+        return;
+      }
+      setPendingCloudMember(updated);
+    };
+
+    const syncFromServerNow = () => {
+      if (settled || inFlightCheck || document.visibilityState === 'hidden') return;
+      inFlightCheck = true;
+      void fetchCloudUserProfileFresh(cloudUid)
+        .then((fresh) => processApprovalStatus(fresh))
+        .catch(() => {})
+        .finally(() => {
+          inFlightCheck = false;
+        });
+    };
+
+    const attachListener = () => {
+      if (settled) return;
+      if (unsubFarmer) {
+        unsubFarmer();
+        unsubFarmer = null;
+      }
+      unsubFarmer = subscribeCloudUserApproval(
+        cloudUid,
+        (updated) => {
+          void processApprovalStatus(updated);
+        },
+        () => {
+          if (settled) return;
+          if (retryTimer !== null) {
+            window.clearTimeout(retryTimer);
+          }
+          retryTimer = window.setTimeout(() => {
+            syncFromServerNow();
+            attachListener();
+          }, 2500);
+        }
+      );
+    };
+
+    attachListener();
+    // Immediate server check on mount so already-approved transitions happen instantly
+    syncFromServerNow();
+
+    // Foreground safety verification in case browser/iframe WebChannel stream stalls
+    const pollInterval = window.setInterval(syncFromServerNow, 3500);
+
+    window.addEventListener('focus', syncFromServerNow);
+    window.addEventListener('online', syncFromServerNow);
+    document.addEventListener('visibilitychange', syncFromServerNow);
+
+    return () => {
+      settled = true;
+      if (unsubFarmer) unsubFarmer();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      window.clearInterval(pollInterval);
+      window.removeEventListener('focus', syncFromServerNow);
+      window.removeEventListener('online', syncFromServerNow);
+      document.removeEventListener('visibilitychange', syncFromServerNow);
+    };
+  }, [
+    isOnline,
+    activeUid,
+    cloudUid,
+    pendingMemberUid,
+    cloudOnboardingNeeded,
+    exitRejectedOrDeletedCloudSession,
+    promotePendingMemberToActive,
+  ]);
+
+  // Real-time listener for Admin pending member queue & active member status changes
+  useEffect(() => {
+    if (!isOnline || !activeUid || !isCloudUser) return undefined;
+
+    if (activeRole === 'pengurus') {
       let lastPendingCount: number | null = null;
-      const unsubAdmin = subscribeAdminPendingMembers((pendingCount) => {
-        if (lastPendingCount === null) {
+      let lastPendingKey: string | null = null;
+      const unsubAdmin = subscribeAdminPendingMembers((pendingCount, signatureKey) => {
+        if (lastPendingKey === null) {
           lastPendingCount = pendingCount;
+          lastPendingKey = signatureKey;
           if (pendingCount > 0) {
-            refreshVault();
+            void refreshVaultRef.current();
           }
           return;
         }
-        if (pendingCount !== lastPendingCount) {
-          if (pendingCount > lastPendingCount) {
+        if (signatureKey !== lastPendingKey || pendingCount !== lastPendingCount) {
+          if (lastPendingCount !== null && pendingCount > lastPendingCount) {
             setBannerNotice(
               `Ada ${pendingCount} permintaan pendaftaran akun petani menunggu persetujuan di tab Pengurus.`
             );
           }
           lastPendingCount = pendingCount;
-          refreshVault();
+          lastPendingKey = signatureKey;
+          void refreshVaultRef.current();
         }
       });
       return () => unsubAdmin();
     }
 
+    if (activeRole === 'anggota') {
+      let activeEffectDisposed = false;
+      let unsubActiveMember: (() => void) | null = null;
+      let retryTimer: number | null = null;
+      let inFlightMemberCheck = false;
+
+      const handleMemberUpdate = (updated: CoopMemberSummary | null) => {
+        if (activeEffectDisposed) return;
+        if (!updated) {
+          void exitRejectedOrDeletedCloudSession(
+            'Akun Anda telah dihapus oleh Admin / Owner Koperasi. Silakan masuk kembali dengan akun Google.'
+          );
+          return;
+        }
+        if (updated.approvalStatus === 'rejected') {
+          const msg = updated.rejectionReason
+            ? `Pendaftaran akun Anda tidak disetujui: ${updated.rejectionReason} Silakan masuk kembali dengan akun Google.`
+            : 'Akun Anda tidak disetujui oleh Admin / Owner Koperasi. Silakan masuk kembali dengan akun Google.';
+          void exitRejectedOrDeletedCloudSession(msg);
+          return;
+        }
+        if (updated.approvalStatus === 'pending') {
+          setActiveUser(null);
+          setCloudOnboardingNeeded(false);
+          setPendingCloudMember(updated);
+          return;
+        }
+        const prev = activeUserRef.current;
+        if (!prev || prev.uid !== updated.uid) return;
+        const changed =
+          prev.accessFrozen !== updated.accessFrozen ||
+          prev.committeeRole !== updated.committeeRole ||
+          prev.monthlyDuesAmount !== updated.monthlyDuesAmount ||
+          prev.unpaidDuesMonths !== updated.unpaidDuesMonths ||
+          prev.lastDuesPaidMonth !== updated.lastDuesPaidMonth ||
+          prev.frozenReason !== updated.frozenReason ||
+          prev.frozenAtIso !== updated.frozenAtIso ||
+          prev.displayName !== updated.displayName ||
+          prev.village !== updated.village ||
+          prev.totalHectares !== updated.totalHectares ||
+          prev.phone !== updated.phone;
+        if (!changed) return;
+
+        if (prev.accessFrozen && !updated.accessFrozen) {
+          setBannerNotice(
+            'Akses akun Anda telah dibuka kembali! Seluruh riwayat data kebun Anda tetap utuh dan siap digunakan.'
+          );
+        } else if (prev.committeeRole !== updated.committeeRole) {
+          if (updated.committeeRole === 'Bendahara') {
+            setBannerNotice(
+              'Anda ditunjuk sebagai Bendahara Koperasi. Tab Aset Koperasi & Iuran kini tersedia.'
+            );
+          } else if (prev.committeeRole === 'Bendahara') {
+            setActiveTab((tab) => (tab === 'aset' ? 'ringkasan' : tab));
+          }
+        }
+        setActiveUser(updated);
+      };
+
+      const syncActiveMemberFromServer = () => {
+        if (activeEffectDisposed || inFlightMemberCheck || document.visibilityState === 'hidden') return;
+        inFlightMemberCheck = true;
+        void fetchCloudUserProfileFresh(activeUid)
+          .then(handleMemberUpdate)
+          .catch(() => {})
+          .finally(() => {
+            inFlightMemberCheck = false;
+          });
+      };
+
+      const attachActiveMemberListener = () => {
+        if (activeEffectDisposed) return;
+        if (unsubActiveMember) {
+          unsubActiveMember();
+          unsubActiveMember = null;
+        }
+        unsubActiveMember = subscribeCloudUserApproval(
+          activeUid,
+          handleMemberUpdate,
+          () => {
+            if (activeEffectDisposed) return;
+            if (retryTimer !== null) {
+              window.clearTimeout(retryTimer);
+            }
+            retryTimer = window.setTimeout(() => {
+              syncActiveMemberFromServer();
+              attachActiveMemberListener();
+            }, 2500);
+          }
+        );
+      };
+
+      attachActiveMemberListener();
+      window.addEventListener('focus', syncActiveMemberFromServer);
+      window.addEventListener('online', syncActiveMemberFromServer);
+      document.addEventListener('visibilitychange', syncActiveMemberFromServer);
+
+      return () => {
+        activeEffectDisposed = true;
+        if (unsubActiveMember) unsubActiveMember();
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        window.removeEventListener('focus', syncActiveMemberFromServer);
+        window.removeEventListener('online', syncActiveMemberFromServer);
+        document.removeEventListener('visibilitychange', syncActiveMemberFromServer);
+      };
+    }
+
     return undefined;
-  }, [
-    isOnline,
-    activeUser,
-    cloudAuthUser,
-    pendingCloudMember,
-    cloudOnboardingNeeded,
-    isCloudUser,
-    refreshVault,
-  ]);
+  }, [isOnline, activeUid, activeRole, isCloudUser, exitRejectedOrDeletedCloudSession]);
+
+  // Enforce strict RBAC boundary on activeTab across role/Bendahara transitions
+  useEffect(() => {
+    if (!activeUser) return;
+    if (activeTab === 'pengurus' && activeUser.role !== 'pengurus') {
+      setActiveTab('ringkasan');
+    } else if (activeTab === 'aset' && !canAccessCoopAssets(activeUser)) {
+      setActiveTab('ringkasan');
+    }
+  }, [activeUser, activeTab]);
 
   const inFlightSyncRef = useRef(false);
   const autoSyncAttemptedRef = useRef(false);
@@ -463,9 +861,11 @@ function SawitKasWorkspace() {
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
+    manualSignInRef.current = true;
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      manualSignInRef.current = false;
       const code = (err as { code?: string })?.code ?? '';
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         throw new Error('Jendela masuk Google ditutup sebelum selesai.');
@@ -479,7 +879,7 @@ function SawitKasWorkspace() {
         );
       }
       throw new Error(
-        err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.'
+        formatFriendlyErrorMessage(err, 'Gagal masuk dengan akun Google.')
       );
     }
   };
@@ -496,11 +896,41 @@ function SawitKasWorkspace() {
     });
     setCloudOnboardingNeeded(false);
     if (registered.approvalStatus === 'approved') {
+      manualSignInRef.current = true;
       setPendingCloudMember(null);
       setActiveUser(registered);
     } else {
       setActiveUser(null);
       setPendingCloudMember(registered);
+    }
+  };
+
+  const handleCheckPendingCloud = async (): Promise<ApprovalStatus | 'deleted'> => {
+    if (!cloudAuthUser) return 'pending';
+    setIsCheckingPendingCloud(true);
+    try {
+      const fresh = await fetchCloudUserProfileFresh(cloudAuthUser.uid);
+      if (!fresh) {
+        await exitRejectedOrDeletedCloudSession(
+          'Permintaan akun Anda tidak disetujui atau telah dihapus oleh Admin / Owner Koperasi. Silakan masuk kembali dengan akun Google.'
+        );
+        return 'deleted';
+      }
+      if (fresh.approvalStatus === 'rejected') {
+        const msg = fresh.rejectionReason
+          ? `Pendaftaran akun Anda tidak disetujui: ${fresh.rejectionReason} Silakan masuk kembali dengan akun Google.`
+          : 'Pendaftaran akun Anda tidak disetujui oleh Admin / Owner Koperasi. Silakan masuk kembali dengan akun Google.';
+        await exitRejectedOrDeletedCloudSession(msg);
+        return 'rejected';
+      }
+      if (fresh.approvalStatus === 'approved') {
+        promotePendingMemberToActive(fresh);
+        return 'approved';
+      }
+      setPendingCloudMember(fresh);
+      return 'pending';
+    } finally {
+      setIsCheckingPendingCloud(false);
     }
   };
 
@@ -517,6 +947,7 @@ function SawitKasWorkspace() {
 
   const handleSelectDemoMember = async (member: CoopMemberSummary) => {
     setAuthError(null);
+    manualSignInRef.current = true;
     try {
       localStorage.setItem(ACTIVE_LOCAL_DEMO_KEY, member.uid);
     } catch {
@@ -525,7 +956,16 @@ function SawitKasWorkspace() {
     setIsCloudUser(false);
     setActiveUser(member);
     setSelectedMemberFilter('all');
+    setSelectedBlockFilter('all');
+    setTxTypeFilter('all');
+    setLedgerYearFilter('all');
+    setSearchQuery('');
+    setConfirmDeleteTxId(null);
+    setBannerNotice(null);
     if (member.role === 'anggota' && activeTab === 'pengurus') {
+      setActiveTab('ringkasan');
+    }
+    if (!canAccessCoopAssets(member) && activeTab === 'aset') {
       setActiveTab('ringkasan');
     }
   };
@@ -536,6 +976,8 @@ function SawitKasWorkspace() {
   };
 
   const handleLogout = async () => {
+    skipNextAutoRestoreRef.current = true;
+    manualSignInRef.current = false;
     try {
       localStorage.removeItem(ACTIVE_LOCAL_DEMO_KEY);
     } catch {
@@ -549,16 +991,42 @@ function SawitKasWorkspace() {
     setPendingCloudMember(null);
     setActiveUser(null);
     setIsCloudUser(false);
+    setTransactions([]);
+    setBlocks([]);
+    setMembers([]);
+    setCoopAssets([]);
+    setSyncStats({
+      pendingCount: 0,
+      lastSyncedIso: null,
+      isSyncing: false,
+      lastError: null,
+    });
     setIsLocked(false);
     setActiveTab('ringkasan');
     setSelectedMemberFilter('all');
+    setSelectedBlockFilter('all');
     setTxTypeFilter('all');
     setLedgerYearFilter('all');
     setSearchQuery('');
     setIsTxModalOpen(false);
+    setTxModalPreset(null);
+    setIsProfileModalOpen(false);
+    setProfileInitialMode('edit');
+    setReturnToTxAfterAddBlock(null);
     setEditingTransaction(null);
     setConfirmDeleteTxId(null);
     setBannerNotice(null);
+  };
+
+  const handleResetForgotLock = async () => {
+    const cleared: SecurityLockConfig = {
+      pinEnabled: false,
+      biometricEnabled: false,
+      autoLockMinutes: securityConfig.autoLockMinutes ?? 5,
+    };
+    await saveSecurityLockConfig(cleared, activeUser?.uid).catch(() => {});
+    setSecurityConfig(cleared);
+    await handleLogout();
   };
 
   const handleSaveTransaction = async (
@@ -579,6 +1047,13 @@ function SawitKasWorkspace() {
       setSelectedMonthKey(updated.monthKey);
       setEditingTransaction(null);
       await refreshVault();
+      if (
+        selectedBlockFilter !== 'all' &&
+        payload.blockId &&
+        payload.blockId !== selectedBlockFilter
+      ) {
+        setSelectedBlockFilter(payload.blockId === 'blk-default' ? 'all' : payload.blockId);
+      }
       return;
     }
 
@@ -594,6 +1069,13 @@ function SawitKasWorkspace() {
     }
     setSelectedMonthKey(created.monthKey);
     await refreshVault();
+    if (
+      selectedBlockFilter !== 'all' &&
+      payload.blockId &&
+      payload.blockId !== selectedBlockFilter
+    ) {
+      setSelectedBlockFilter(payload.blockId === 'blk-default' ? 'all' : payload.blockId);
+    }
   };
 
   const handleDeleteTransaction = async (txId: string) => {
@@ -620,21 +1102,175 @@ function SawitKasWorkspace() {
     }
   };
 
-  const handleCreateBlock = async (payload: HarvestBlockPayload) => {
-    if (!activeUser) return;
-    await createEncryptedBlock({
-      activeUser,
+  const handleCreateBlock = async (
+    payload: HarvestBlockPayload,
+    identityUpdates?: { displayName: string; village: string; phone?: string }
+  ): Promise<HarvestBlock | undefined> => {
+    if (!activeUser) return undefined;
+    let targetUser = activeUser;
+    if (identityUpdates) {
+      targetUser = await updateFarmerIdentityOnly({
+        activeUser,
+        cloudEmail: cloudAuthUser?.email ?? null,
+        isCloudUser,
+        isOnline,
+        displayName: identityUpdates.displayName,
+        village: identityUpdates.village,
+        phone: identityUpdates.phone,
+      });
+    }
+    const createdBlock = await createEncryptedBlock({
+      activeUser: targetUser,
       payload,
       isOnline,
       isCloudUser,
     });
+    const nextTotalHectares =
+      Math.round(
+        (blocks
+          .filter((b) => b.memberId === activeUser.uid)
+          .reduce((sum, b) => sum + b.payload.hectares, 0) +
+          payload.hectares) *
+          100
+      ) / 100;
+    setActiveUser({
+      ...targetUser,
+      totalHectares: nextTotalHectares,
+    });
     await refreshVault();
-    setBannerNotice(`Blok kebun "${payload.name}" berhasil ditambahkan dan dienkripsi.`);
+    setBannerNotice(
+      `Blok kebun "${payload.name}" (${payload.hectares} Ha) berhasil ditambahkan dan dienkripsi.`
+    );
+
+    if (returnToTxAfterAddBlock) {
+      const nextTxType = returnToTxAfterAddBlock;
+      setReturnToTxAfterAddBlock(null);
+      setProfileInitialMode('edit');
+      setIsProfileModalOpen(false);
+      setEditingTransaction(null);
+      setTxModalPreset({
+        txType: nextTxType,
+        blockId: createdBlock.blockId,
+      });
+      setIsTxModalOpen(true);
+    }
+
+    return createdBlock;
+  };
+
+  const handleDeleteBlock = async (blockId: string) => {
+    if (!activeUser) return;
+    const targetBlock = blocks.find((b) => b.blockId === blockId);
+    const updatedMember = await deleteEncryptedBlockRecord({
+      activeUser,
+      blockId,
+      existingBlocks: blocks,
+      isCloudUser,
+      isOnline,
+    });
+    setActiveUser(updatedMember);
+    if (selectedBlockFilter === blockId) {
+      setSelectedBlockFilter('all');
+    }
+    await refreshVault();
+    setBannerNotice(
+      `Blok kebun "${targetBlock?.payload.name || 'terpilih'}" berhasil dihapus.`
+    );
   };
 
   const handleUpdateSecurityConfig = async (next: SecurityLockConfig) => {
-    await saveSecurityLockConfig(next);
+    await saveSecurityLockConfig(next, activeUser?.uid);
     setSecurityConfig(next);
+  };
+
+  const handleSaveProfile = async (
+    targetBlockId: string | null,
+    input: FarmerRegistrationInput
+  ) => {
+    if (!activeUser) return;
+    const updatedMember = await updateFarmerProfileAndBlock({
+      activeUser,
+      cloudEmail: cloudAuthUser?.email ?? null,
+      isCloudUser,
+      isOnline,
+      existingBlocks: blocks,
+      targetBlockId,
+      input,
+    });
+    setActiveUser(updatedMember);
+    await refreshVault();
+    setBannerNotice(
+      `Profil ${updatedMember.displayName} dan data kebun berhasil diperbarui.`
+    );
+  };
+
+  const handleUpdateBlockSchedule = async (
+    block: HarvestBlock,
+    schedule: BlockScheduleUpdateInput
+  ) => {
+    if (!activeUser) return;
+    const updatedBlock = await updateBlockSchedule({
+      activeUser,
+      block,
+      schedule,
+      isOnline,
+      isCloudUser,
+    });
+    setBlocks((prev) =>
+      prev.map((b) => (b.blockId === updatedBlock.blockId ? updatedBlock : b))
+    );
+    await refreshVault();
+    const harvestLabel =
+      schedule.harvestScheduleMode === 'custom'
+        ? `${schedule.harvestIntervalDays} hari (mandiri)`
+        : 'rekomendasi';
+    const fertLabel =
+      schedule.fertilizerScheduleMode === 'custom'
+        ? `${schedule.fertilizerIntervalDays} hari (mandiri)`
+        : 'rekomendasi';
+    setBannerNotice(
+      `Jadwal ${updatedBlock.payload.name} disimpan: rotasi panen ${harvestLabel}, pemupukan ${fertLabel}.`
+    );
+  };
+
+  const handleQuickRecordActivity = (kind: 'harvest' | 'fertilizer', blockId: string) => {
+    setEditingTransaction(null);
+    setTxModalPreset({
+      txType: kind === 'harvest' ? 'income' : 'expense',
+      blockId,
+      ...(kind === 'fertilizer' ? { expenseCategory: 'Pupuk & Nutrisi' } : {}),
+    });
+    setIsTxModalOpen(true);
+  };
+
+  const handleExportCalendarEvent = (event: CalendarScheduleEventInput) => {
+    const activitySlug = event.kind === 'harvest' ? 'panen' : 'pupuk';
+    const ok = downloadScheduleCalendarIcs(
+      [event],
+      `sawitkas-${activitySlug}-${event.dueDateIso}.ics`
+    );
+    if (!ok) {
+      setBannerNotice('Jadwal kalender belum dapat dibuat karena tanggal target belum tersedia.');
+      return;
+    }
+    const activityLabel = event.kind === 'harvest' ? 'Panen TBS' : 'Pemupukan';
+    setBannerNotice(
+      `Pengingat kalender "${activityLabel} · ${event.blockName}" (${event.dueDateIso}) siap! Buka file .ics yang terunduh untuk menyimpannya ke Kalender HP agar berbunyi otomatis tanpa internet.`
+    );
+  };
+
+  const handleExportAllCalendarEvents = () => {
+    const events = collectCalendarEventsFromSummaries(blockScheduleSummaries);
+    if (events.length === 0) {
+      setBannerNotice(
+        'Belum ada tanggal target jadwal. Catat minimal satu transaksi panen atau pemupukan terlebih dahulu.'
+      );
+      return;
+    }
+    downloadScheduleCalendarIcs(events, 'sawitkas-semua-jadwal-kebun.ics');
+    setBannerNotice(
+      `${events.length} pengingat jadwal panen & pemupukan diunduh. Buka file .ics tersebut untuk menyimpan semuanya ke Kalender HP Anda.`
+    );
   };
 
   const handleApproveMember = async (uid: string) => {
@@ -655,6 +1291,103 @@ function SawitKasWorkspace() {
     const rejected = await rejectCoopMember(uid, reason);
     await refreshVault();
     setBannerNotice(`Pendaftaran ${rejected.displayName} (${rejected.memberCode}) ditolak.`);
+  };
+
+  const handleDeleteMember = async (member: CoopMemberSummary) => {
+    if (!activeUser || activeUser.role !== 'pengurus') {
+      throw new Error('Hanya Pengurus / Admin Koperasi yang dapat menghapus akun anggota.');
+    }
+    if (isCloudUser && !isOnline) {
+      throw new Error('Sambungkan internet terlebih dahulu untuk menghapus akun anggota dari cloud koperasi.');
+    }
+    await deleteCoopMember({
+      uid: member.uid,
+      actorUid: activeUser.uid,
+      isCloudUser,
+    });
+    if (selectedMemberFilter === member.uid) {
+      setSelectedMemberFilter('all');
+    }
+    await refreshVault();
+    setBannerNotice(
+      `Akun ${member.displayName} (${member.memberCode}) beserta seluruh data kebunnya berhasil dihapus permanen.`
+    );
+  };
+
+  const handleSaveCoopAsset = async (
+    input: CoopAssetFormInput,
+    existingAssetId?: string | null
+  ) => {
+    if (!activeUser) return;
+    const saved = await saveCoopAsset({
+      existingAssetId,
+      input,
+      actor: activeUser,
+      isCloudUser,
+      isOnline,
+    });
+    const updatedList = await loadCoopAssets(isCloudUser, isOnline);
+    setCoopAssets(updatedList);
+    setBannerNotice(
+      existingAssetId
+        ? `Aset "${saved.name}" berhasil diperbarui.`
+        : `Aset baru "${saved.name}" (${saved.category}) berhasil dicatat.`
+    );
+  };
+
+  const handleDeleteCoopAsset = async (asset: CoopAssetItem) => {
+    if (!activeUser) return;
+    await deleteCoopAsset({
+      assetId: asset.assetId,
+      actor: activeUser,
+      isCloudUser,
+      isOnline,
+    });
+    const updatedList = await loadCoopAssets(isCloudUser, isOnline);
+    setCoopAssets(updatedList);
+    setBannerNotice(`Aset "${asset.name}" telah dihapus dari daftar aset koperasi.`);
+  };
+
+  const handleUpdateMemberDues = async (
+    targetMember: CoopMemberSummary,
+    updates: MemberDuesUpdateInput
+  ) => {
+    if (!activeUser) return;
+    const updatedMember = await updateMemberCommitteeAndDues({
+      actor: activeUser,
+      targetMember,
+      updates,
+      isCloudUser,
+      isOnline,
+    });
+    setMembers((prev) =>
+      prev.map((m) => (m.uid === updatedMember.uid ? updatedMember : m))
+    );
+    if (updatedMember.uid === activeUser.uid) {
+      setActiveUser(updatedMember);
+    }
+    await refreshVault();
+
+    if (updates.accessFrozen === true) {
+      setBannerNotice(
+        `Akses ${updatedMember.displayName} dibekukan sementara sesuai AD/ART. Seluruh riwayat data kebunnya tetap aman dan tidak terhapus.`
+      );
+    } else if (
+      targetMember.accessFrozen &&
+      updates.accessFrozen === false
+    ) {
+      setBannerNotice(
+        `Akses ${updatedMember.displayName} berhasil dibuka kembali! Seluruh riwayat data terakhirnya siap ditampilkan.`
+      );
+    } else if (updates.committeeRole !== undefined) {
+      setBannerNotice(
+        `Jabatan ${updatedMember.displayName} diperbarui menjadi ${updatedMember.committeeRole}.`
+      );
+    } else {
+      setBannerNotice(
+        `Catatan iuran ${updatedMember.displayName} berhasil diperbarui.`
+      );
+    }
   };
 
   // Role-filtered transactions (strictly own records for Anggota, all or filtered for Pengurus)
@@ -679,7 +1412,43 @@ function SawitKasWorkspace() {
     return blocks.filter((b) => b.memberId === activeUser.uid);
   }, [blocks, activeUser]);
 
-  const activeReportTransactions = roleScopedTransactions;
+  const ownBlockIds = useMemo(
+    () => new Set(ownBlocks.map((b) => b.blockId)),
+    [ownBlocks]
+  );
+
+  const scopedScheduleBlocks = useMemo(() => {
+    if (!activeUser) return [];
+    if (activeUser.role === 'pengurus') {
+      return selectedMemberFilter === 'all'
+        ? blocks
+        : blocks.filter((b) => b.memberId === selectedMemberFilter);
+    }
+    return ownBlocks;
+  }, [activeUser, selectedMemberFilter, blocks, ownBlocks]);
+
+  const selectedFilterBlock = useMemo(() => {
+    if (selectedBlockFilter === 'all') return null;
+    return scopedScheduleBlocks.find((b) => b.blockId === selectedBlockFilter) ?? null;
+  }, [selectedBlockFilter, scopedScheduleBlocks]);
+
+  useEffect(() => {
+    setSelectedBlockFilter('all');
+  }, [activeUser?.uid, selectedMemberFilter]);
+
+  useEffect(() => {
+    if (
+      selectedBlockFilter !== 'all' &&
+      !scopedScheduleBlocks.some((b) => b.blockId === selectedBlockFilter)
+    ) {
+      setSelectedBlockFilter('all');
+    }
+  }, [selectedBlockFilter, scopedScheduleBlocks]);
+
+  const activeReportTransactions = useMemo(
+    () => filterTransactionsByBlock(roleScopedTransactions, selectedBlockFilter, scopedScheduleBlocks),
+    [roleScopedTransactions, selectedBlockFilter, scopedScheduleBlocks]
+  );
 
   const availableYears = useMemo(
     () => getAvailableYears(activeReportTransactions, '2026'),
@@ -697,7 +1466,7 @@ function SawitKasWorkspace() {
 
   // Keep selected year and month synced to existing data only when scope/account changes,
   // preserving explicit user selection of 0-transaction months on the chart.
-  const scopeKey = `${activeUser?.uid ?? ''}::${selectedMemberFilter}::${activeReportTransactions.length > 0 ? 'nonempty' : 'empty'}`;
+  const scopeKey = `${activeUser?.uid ?? ''}::${selectedMemberFilter}::${selectedBlockFilter}::${activeReportTransactions.length > 0 ? 'nonempty' : 'empty'}`;
   const lastAutoScopeRef = useRef<string>('');
 
   useEffect(() => {
@@ -728,6 +1497,9 @@ function SawitKasWorkspace() {
 
   const activeHectares = useMemo(() => {
     if (!activeUser) return 1;
+    if (selectedFilterBlock) {
+      return selectedFilterBlock.payload.hectares || 1;
+    }
     if (activeUser.role === 'pengurus' && selectedMemberFilter === 'all') {
       return (
         members
@@ -742,7 +1514,7 @@ function SawitKasWorkspace() {
       );
     }
     return ownBlocks.reduce((acc, b) => acc + b.payload.hectares, 0) || activeUser.totalHectares;
-  }, [activeUser, selectedMemberFilter, members, ownBlocks]);
+  }, [activeUser, selectedFilterBlock, selectedMemberFilter, members, ownBlocks]);
 
   const monthlyReport = useMemo(
     () => generateMonthlyReport(activeReportTransactions, selectedMonthKey, activeHectares),
@@ -760,37 +1532,187 @@ function SawitKasWorkspace() {
   );
 
   const blockProfitability = useMemo(() => {
-    const scopedBlocks =
-      activeUser?.role === 'pengurus'
-        ? selectedMemberFilter === 'all'
-          ? blocks
-          : blocks.filter((b) => b.memberId === selectedMemberFilter)
-        : ownBlocks;
-    return summarizeBlockProfitability(activeReportTransactions, scopedBlocks);
-  }, [activeUser, selectedMemberFilter, blocks, ownBlocks, activeReportTransactions]);
+    return summarizeBlockProfitability(roleScopedTransactions, scopedScheduleBlocks);
+  }, [roleScopedTransactions, scopedScheduleBlocks]);
+
+  const allBlockScheduleSummaries = useMemo(() => {
+    return computeBlockSchedules(
+      scopedScheduleBlocks,
+      roleScopedTransactions,
+      getLocalTodayIso()
+    );
+  }, [scopedScheduleBlocks, roleScopedTransactions]);
+
+  const blockScheduleSummaries = useMemo(() => {
+    if (!selectedFilterBlock) return allBlockScheduleSummaries;
+    return allBlockScheduleSummaries.filter((s) => s.blockId === selectedFilterBlock.blockId);
+  }, [allBlockScheduleSummaries, selectedFilterBlock]);
+
+  const actionableScheduleAlerts = useMemo(
+    () => extractActionableScheduleAlerts(blockScheduleSummaries),
+    [blockScheduleSummaries]
+  );
+
+  // Keep per-device notification preference synced when user switches or permission changes
+  useEffect(() => {
+    const syncPermission = () => setDeviceNotifPermission(getDeviceNotificationPermissionStatus());
+    syncPermission();
+    if (!activeUser?.uid) {
+      setDeviceNotifEnabled(false);
+    } else {
+      setDeviceNotifEnabled(readDeviceNotificationEnabled(activeUser.uid));
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') syncPermission();
+    };
+    window.addEventListener('focus', syncPermission);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', syncPermission);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [activeUser?.uid]);
+
+  // Option 1: Trigger local device screen notification once per day/due-date when app is opened or synced
+  useEffect(() => {
+    if (
+      !activeUser?.uid ||
+      isLocked ||
+      !deviceNotifEnabled ||
+      deviceNotifPermission !== 'granted' ||
+      actionableScheduleAlerts.length === 0
+    ) {
+      return;
+    }
+
+    const todayIso = getLocalTodayIso();
+    const prevRecord = readSentNotificationsRecord(activeUser.uid);
+    const { toNotify, nextRecord } = filterUnsentDailyNotifications(
+      actionableScheduleAlerts,
+      todayIso,
+      prevRecord
+    );
+
+    if (toNotify.length === 0) return;
+
+    const copy = formatAlertNotificationCopy(toNotify);
+    if (!copy) return;
+
+    let cancelled = false;
+    void dispatchDeviceNotification(copy).then((sent) => {
+      if (!cancelled && sent) {
+        writeSentNotificationsRecord(activeUser.uid, nextRecord);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeUser?.uid,
+    isLocked,
+    deviceNotifEnabled,
+    deviceNotifPermission,
+    actionableScheduleAlerts,
+  ]);
+
+  const handleToggleDeviceNotifications = async () => {
+    if (!activeUser?.uid) return;
+    const currentStatus = getDeviceNotificationPermissionStatus();
+    setDeviceNotifPermission(currentStatus);
+
+    if (currentStatus === 'unsupported') {
+      setBannerNotice(
+        'Browser atau mode tampilan ini belum mendukung notifikasi layar perangkat. Gunakan tombol Simpan ke Kalender HP agar tetap mendapat pengingat otomatis.'
+      );
+      return;
+    }
+
+    if (deviceNotifEnabled && currentStatus === 'granted') {
+      writeDeviceNotificationEnabled(activeUser.uid, false);
+      setDeviceNotifEnabled(false);
+      setBannerNotice('Notifikasi layar perangkat dimatikan untuk perangkat ini.');
+      return;
+    }
+
+    let nextPerm: NotificationPermission = currentStatus === 'granted' ? 'granted' : 'default';
+    if (nextPerm !== 'granted' && currentStatus !== 'denied') {
+      try {
+        nextPerm = await Notification.requestPermission();
+      } catch {
+        nextPerm = getDeviceNotificationPermissionStatus() === 'denied' ? 'denied' : 'default';
+      }
+    }
+
+    const mappedStatus = getDeviceNotificationPermissionStatus();
+    setDeviceNotifPermission(mappedStatus);
+    const effectivePerm =
+      mappedStatus === 'granted' || mappedStatus === 'denied' ? mappedStatus : nextPerm;
+
+    if (effectivePerm === 'granted') {
+      writeDeviceNotificationEnabled(activeUser.uid, true);
+      setDeviceNotifEnabled(true);
+
+      const todayIso = getLocalTodayIso();
+      if (actionableScheduleAlerts.length > 0) {
+        const copy = formatAlertNotificationCopy(actionableScheduleAlerts);
+        if (copy) {
+          const sent = await dispatchDeviceNotification(copy);
+          if (sent) {
+            const { nextRecord } = filterUnsentDailyNotifications(
+              actionableScheduleAlerts,
+              todayIso,
+              readSentNotificationsRecord(activeUser.uid)
+            );
+            writeSentNotificationsRecord(activeUser.uid, nextRecord);
+          }
+        }
+      } else {
+        await dispatchDeviceNotification({
+          title: 'SawitKas · Notifikasi Jadwal Aktif',
+          body: 'Semua blok masih sesuai jadwal. Notifikasi layar akan muncul saat ada jadwal panen atau pemupukan yang jatuh tempo.',
+          tag: 'sawitkas-notif-enabled',
+        });
+      }
+
+      setBannerNotice(
+        'Notifikasi layar perangkat aktif! Pengingat akan muncul saat aplikasi dibuka jika ada jadwal panen atau pemupukan yang jatuh tempo.'
+      );
+    } else if (effectivePerm === 'denied') {
+      writeDeviceNotificationEnabled(activeUser.uid, false);
+      setDeviceNotifEnabled(false);
+      setBannerNotice(
+        'Izin notifikasi ditolak browser. Buka pengaturan izin situs di browser Anda atau gunakan tombol Simpan ke Kalender HP.'
+      );
+    } else {
+      setBannerNotice(
+        'Izin notifikasi belum disetujui. Pilih Izinkan saat browser meminta izin, atau gunakan tombol Simpan ke Kalender HP.'
+      );
+    }
+  };
 
   const filteredListTransactions = useMemo(() => {
-    return roleScopedTransactions.filter((t) => {
+    return activeReportTransactions.filter((t) => {
       if (txTypeFilter !== 'all' && t.txType !== txTypeFilter) return false;
       if (ledgerYearFilter !== 'all' && !t.monthKey.startsWith(`${ledgerYearFilter}-`)) {
         return false;
       }
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
-        const hay = `${t.payload.category} ${t.payload.blockName} ${t.payload.counterparty} ${t.payload.notes} ${t.memberName}`.toLowerCase();
+        const lineNames = (t.payload.lineItems || []).map((i) => i.productName).join(' ');
+        const hay = `${t.payload.category} ${t.payload.productName || ''} ${t.payload.itemQuantity || ''} ${lineNames} ${t.payload.blockName} ${t.payload.counterparty} ${t.payload.notes} ${t.memberName}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [roleScopedTransactions, txTypeFilter, ledgerYearFilter, searchQuery]);
+  }, [activeReportTransactions, txTypeFilter, ledgerYearFilter, searchQuery]);
 
   useEffect(() => {
     setLedgerPage(1);
-  }, [txTypeFilter, ledgerYearFilter, searchQuery, selectedMemberFilter, activeUser?.uid]);
+  }, [txTypeFilter, ledgerYearFilter, searchQuery, selectedMemberFilter, selectedBlockFilter, activeUser?.uid]);
 
   useEffect(() => {
     setConfirmDeleteTxId(null);
-  }, [activeTab, ledgerPage, selectedMemberFilter]);
+  }, [activeTab, ledgerPage, selectedMemberFilter, selectedBlockFilter]);
 
   const paginatedLedger = useMemo(
     () => paginateItems(filteredListTransactions, ledgerPage, 10),
@@ -813,9 +1735,11 @@ function SawitKasWorkspace() {
         cloudAuthUser={cloudAuthUser}
         cloudOnboardingNeeded={cloudOnboardingNeeded}
         pendingCloudMember={pendingCloudMember}
+        isCheckingPendingCloud={isCheckingPendingCloud}
         onGoogleSignIn={handleGoogleSignIn}
         onGoogleSignOut={handleLogout}
         onCloudFarmerRegister={handleCloudFarmerRegister}
+        onCheckPendingCloud={handleCheckPendingCloud}
         onCancelPendingCloud={handleCancelPendingCloud}
         onResubmitRejectedCloud={handleResubmitRejectedCloud}
         onSelectDemoMember={handleSelectDemoMember}
@@ -824,14 +1748,126 @@ function SawitKasWorkspace() {
     );
   }
 
-  if (isLocked && securityConfig.pinEnabled) {
+  if (lockResolvedUid !== activeUser.uid) {
+    return (
+      <div className="min-h-screen bg-[#F7F8F5] flex items-center justify-center p-6">
+        <p className="text-sm text-slate-600">Memeriksa kunci keamanan SawitKas...</p>
+      </div>
+    );
+  }
+
+  if (isLocked && hasSecurityLock) {
     return (
       <LockScreen
         config={securityConfig}
         userName={activeUser.displayName}
         onUnlock={() => setIsLocked(false)}
-        onResetDemoLock={handleLogout}
+        onResetDemoLock={handleResetForgotLock}
       />
+    );
+  }
+
+  const signatories = resolveCommitteeSignatories(members, activeUser);
+  const hasCoopAssetAccess = canAccessCoopAssets(activeUser);
+
+  if (activeUser.accessFrozen && activeUser.role !== 'pengurus') {
+    const monthlyDues = activeUser.monthlyDuesAmount ?? 50000;
+    const unpaidMonths = activeUser.unpaidDuesMonths ?? 0;
+    return (
+      <div className="min-h-screen bg-[#F7F8F5] flex items-center justify-center p-6">
+        <div className="w-full max-w-lg bg-white border border-[#E2E6DF] rounded-2xl p-6 sm:p-8 space-y-5">
+          <div className="w-12 h-12 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6 text-red-700" />
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold uppercase tracking-wider text-red-700">
+              Pemberitahuan AD/ART Koperasi
+            </p>
+            <h1 className="text-2xl font-bold text-[#11221B]">
+              Akses Akun Dibekukan Sementara
+            </h1>
+            <p className="text-sm text-slate-700 leading-relaxed">
+              Halo <span className="font-bold text-[#11221B]">{activeUser.displayName}</span>{' '}
+              (<span className="font-mono">{activeUser.memberCode}</span>), akses ke aplikasi
+              SawitKas dibekukan sementara karena tunggakan iuran bulanan koperasi.
+            </p>
+          </div>
+
+          <div className="p-4 rounded-xl bg-[#FAFBF8] border border-[#E2E6DF] space-y-1.5 text-sm">
+            <p className="flex items-center justify-between gap-2">
+              <span className="text-slate-700">Tunggakan Iuran</span>
+              <span className="font-mono font-bold text-red-700">
+                {unpaidMonths} bulan ({formatIdr(monthlyDues * unpaidMonths)})
+              </span>
+            </p>
+            <p className="flex items-center justify-between gap-2">
+              <span className="text-slate-700">Iuran Bulanan</span>
+              <span className="font-mono font-semibold text-[#11221B]">
+                {formatIdr(monthlyDues)}/bulan
+              </span>
+            </p>
+            {activeUser.frozenReason && (
+              <p className="pt-1.5 border-t border-[#E2E6DF] text-xs text-slate-700">
+                Keterangan: {activeUser.frozenReason}
+              </p>
+            )}
+          </div>
+
+          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-[#14532D] leading-relaxed">
+            <p className="font-bold mb-1">Data Kebun Anda 100% Aman &amp; Tersimpan</p>
+            <p>
+              Seluruh riwayat panen TBS, pengeluaran pupuk, dan blok kebun Anda tidak dihapus.
+              Setelah melunasi iuran kas kepada{' '}
+              <span className="font-semibold">
+                {signatories.bendaharaName === 'Bendahara Koperasi'
+                  ? 'Bendahara Koperasi'
+                  : `Bendahara (${signatories.bendaharaName})`}
+              </span>{' '}
+              atau{' '}
+              <span className="font-semibold">
+                {signatories.ketuaName === 'Ketua Koperasi'
+                  ? 'Ketua / Admin Koperasi'
+                  : `Ketua/Admin (${signatories.ketuaName})`}
+              </span>
+              , akses akun Anda akan dibuka kembali dan semua data terakhir Anda akan tampil lengkap.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+            {isCloudUser && isOnline && (
+              <button
+                type="button"
+                onClick={() => {
+                  void fetchCloudUserProfileFresh(activeUser.uid)
+                    .then((fresh) => {
+                      if (fresh) {
+                        setActiveUser(fresh);
+                        if (!fresh.accessFrozen) {
+                          setBannerNotice(
+                            'Akses akun Anda telah dibuka kembali! Seluruh riwayat data kebun tampil kembali.'
+                          );
+                        }
+                      }
+                    })
+                    .catch(() => {});
+                }}
+                className="h-11 px-4 rounded-xl border border-[#E2E6DF] bg-white hover:bg-slate-50 text-sm font-semibold text-[#11221B] inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-4 h-4 text-[#15803D]" />
+                Periksa Status Akses
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="h-11 px-5 rounded-xl bg-[#11221B] hover:bg-[#1D352B] text-white text-sm font-semibold inline-flex items-center gap-1.5 ml-auto"
+            >
+              <LogOut className="w-4 h-4" />
+              Ganti Akun
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -850,6 +1886,15 @@ function SawitKasWorkspace() {
             id: 'pengurus' as const,
             label: pendingMemberCount > 0 ? `Pengurus (${pendingMemberCount})` : 'Pengurus',
             icon: <Users className="w-4 h-4" />,
+          },
+        ]
+      : []),
+    ...(hasCoopAssetAccess
+      ? [
+          {
+            id: 'aset' as const,
+            label: 'Aset',
+            icon: <Building2 className="w-4 h-4" />,
           },
         ]
       : []),
@@ -894,23 +1939,24 @@ function SawitKasWorkspace() {
             <button
               type="button"
               onClick={() => {
-                setEditingTransaction(null);
-                setIsTxModalOpen(true);
+                setReturnToTxAfterAddBlock(null);
+                setProfileInitialMode('edit');
+                setIsProfileModalOpen(true);
               }}
-              className="h-11 px-4 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+              className="h-11 px-4 rounded-xl border border-[#E2E6DF] bg-white hover:bg-[#F7F8F5] text-[#11221B] text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
             >
-              <Plus className="w-4 h-4" />
-              Catat Transaksi
+              <User className="w-4 h-4 text-[#15803D]" />
+              Profil
             </button>
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-4 sm:pt-5 space-y-5">
         {/* Contextual Member & Sync Subheader */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-[#E2E6DF] rounded-2xl px-4 sm:px-5 py-3.5 print:hidden">
-          <div className="min-w-0 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-sm text-slate-700">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 pb-4 border-b border-[#E2E6DF] print:hidden">
+          <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm text-slate-700">
             <span className="font-bold text-base text-[#11221B]">
               {activeUser.displayName}
             </span>
@@ -919,8 +1965,10 @@ function SawitKasWorkspace() {
             <span aria-hidden="true" className="hidden md:inline">·</span>
             <span className="hidden md:inline">
               {activeUser.role === 'pengurus'
-                ? 'Admin / Owner Koperasi (Pantau Semua Anggota)'
-                : 'Petani / Anggota (Catatan Pribadi)'}
+                ? `Admin / Owner Koperasi · ${resolveCommitteeRole(activeUser)}`
+                : resolveCommitteeRole(activeUser) === 'Bendahara'
+                  ? 'Bendahara Koperasi (Akses Aset & Iuran)'
+                  : `${resolveCommitteeRole(activeUser)} (Catatan Pribadi)`}
             </span>
             <span aria-hidden="true" className="hidden lg:inline">·</span>
             <span className="hidden lg:inline">
@@ -928,9 +1976,25 @@ function SawitKasWorkspace() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingTransaction(null);
+                setTxModalPreset(
+                  selectedBlockFilter !== 'all' && ownBlockIds.has(selectedBlockFilter)
+                    ? { txType: 'income', blockId: selectedBlockFilter }
+                    : null
+                );
+                setIsTxModalOpen(true);
+              }}
+              className="h-10 px-4 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition"
+            >
+              <Plus className="w-4 h-4" />
+              Catat Transaksi
+            </button>
             <PWAInstallButton />
-            {securityConfig.pinEnabled && (
+            {hasSecurityLock && (
               <button
                 type="button"
                 onClick={() => setIsLocked(true)}
@@ -992,7 +2056,63 @@ function SawitKasWorkspace() {
 
         {/* Active View Content */}
         {activeTab === 'ringkasan' && (
-          <div className="space-y-6">
+          <div className="space-y-5">
+            {/* Compact Single-Row Per-Location / Block Selector */}
+            {scopedScheduleBlocks.length > 0 && (
+              <section
+                id="block-scope-filter"
+                aria-label="Filter Keuangan per Lokasi Blok"
+                className="bg-white border border-[#E2E6DF] rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2.5"
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <label
+                    htmlFor="block-scope-select"
+                    className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-600 whitespace-nowrap shrink-0"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-[#15803D]" />
+                    <span className="hidden sm:inline">Lokasi Kebun</span>
+                  </label>
+                  <select
+                    id="block-scope-select"
+                    aria-label="Pilih Lokasi Blok Kebun"
+                    value={selectedBlockFilter}
+                    onChange={(e) => setSelectedBlockFilter(e.target.value)}
+                    className="h-9 min-w-0 flex-1 sm:flex-initial sm:min-w-[260px] px-3 rounded-lg border border-[#E2E6DF] bg-[#FAFBF8] text-xs sm:text-sm font-semibold text-[#11221B] focus:outline-none focus:border-[#15803D]"
+                  >
+                    <option value="all">
+                      Semua Blok ({formatNumber(Math.round(scopedScheduleBlocks.reduce((s, b) => s + b.payload.hectares, 0) * 100) / 100)} Ha)
+                    </option>
+                    {scopedScheduleBlocks.map((blk) => (
+                      <option key={blk.blockId} value={blk.blockId}>
+                        {blk.payload.name} ({blk.payload.hectares} Ha)
+                      </option>
+                    ))}
+                  </select>
+                  {selectedBlockFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBlockFilter('all')}
+                      className="hidden sm:inline-flex h-9 px-2.5 rounded-lg border border-[#E2E6DF] bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 items-center whitespace-nowrap shrink-0"
+                    >
+                      Semua Blok
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReturnToTxAfterAddBlock(null);
+                    setProfileInitialMode('add_block');
+                    setIsProfileModalOpen(true);
+                  }}
+                  className="h-9 px-3 rounded-lg border border-[#E2E6DF] bg-white hover:bg-[#EAF3EC] hover:border-[#15803D] text-xs font-semibold text-[#15803D] inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Tambah Blok
+                </button>
+              </section>
+            )}
+
             {/* KPI Strip */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-[#E2E6DF] rounded-2xl p-5">
@@ -1043,6 +2163,87 @@ function SawitKasWorkspace() {
                 </p>
               </div>
             </div>
+
+            {/* Actionable Per-Block Harvest & Fertilization Reminder Strip */}
+            {actionableScheduleAlerts.length > 0 && (
+              <section className="bg-white border border-[#E2E6DF] rounded-2xl p-4 sm:p-5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                  <div className="flex items-center gap-2">
+                    <Bell className="w-4 h-4 text-[#C2410C] shrink-0" />
+                    <h2 className="text-base font-bold text-[#11221B]">
+                      Jadwal Panen &amp; Pemupukan Jatuh Tempo ({actionableScheduleAlerts.length})
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('profitabilitas')}
+                    className="text-sm font-semibold text-[#15803D] hover:underline whitespace-nowrap"
+                  >
+                    Kelola di Tab Panen →
+                  </button>
+                </div>
+
+                <div className="divide-y divide-[#E2E6DF] border-t border-[#E2E6DF]">
+                  {actionableScheduleAlerts.slice(0, 4).map((alert) => (
+                    <div
+                      key={alert.id}
+                      className="py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+                    >
+                      <div>
+                        <p className="text-sm font-bold text-[#11221B]">
+                          {alert.blockName}{' '}
+                          <span aria-hidden="true">·</span>{' '}
+                          <span
+                            className={
+                              alert.urgency === 'overdue' ? 'text-red-800' : 'text-[#C2410C]'
+                            }
+                          >
+                            {alert.statusLabel}
+                          </span>
+                        </p>
+                        <p className="text-xs text-slate-700 mt-0.5">
+                          {alert.kind === 'harvest' ? 'Rotasi Panen' : 'Pemupukan'} (
+                          {alert.mode === 'custom'
+                            ? `Mandiri ${alert.intervalDays} hari`
+                            : `Rekomendasi ${alert.intervalDays} hari`}
+                          ) · Terakhir <span className="font-mono">{alert.lastDateIso}</span> · Target{' '}
+                          <span className="font-mono font-semibold">{alert.nextDueDateIso}</span>
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleExportCalendarEvent({
+                              blockId: alert.blockId,
+                              blockName: alert.blockName,
+                              kind: alert.kind,
+                              dueDateIso: alert.nextDueDateIso,
+                              lastDateIso: alert.lastDateIso,
+                              intervalDays: alert.intervalDays,
+                              mode: alert.mode,
+                            })
+                          }
+                          className="h-9 px-3 rounded-lg border border-[#E2E6DF] bg-white hover:bg-slate-50 text-xs font-semibold text-[#11221B] inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <CalendarPlus className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                          + Kalender HP
+                        </button>
+                        {ownBlockIds.has(alert.blockId) && (
+                          <button
+                            type="button"
+                            onClick={() => handleQuickRecordActivity(alert.kind, alert.blockId)}
+                            className="h-9 px-3.5 rounded-lg bg-[#15803D] hover:bg-[#166534] text-white text-xs sm:text-sm font-semibold whitespace-nowrap"
+                          >
+                            {alert.kind === 'harvest' ? '+ Catat Panen' : '+ Catat Pupuk'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Monthly Cashflow Visual */}
             <section className="bg-white border border-[#E2E6DF] rounded-2xl p-5">
@@ -1172,6 +2373,11 @@ function SawitKasWorkspace() {
                     type="button"
                     onClick={() => {
                       setEditingTransaction(null);
+                      setTxModalPreset(
+                        selectedBlockFilter !== 'all' && ownBlockIds.has(selectedBlockFilter)
+                          ? { txType: 'income', blockId: selectedBlockFilter }
+                          : null
+                      );
                       setIsTxModalOpen(true);
                     }}
                     className="h-11 px-5 rounded-xl bg-[#15803D] text-white text-sm font-semibold"
@@ -1193,6 +2399,14 @@ function SawitKasWorkspace() {
                             <span className="text-base font-bold text-[#11221B]">
                               {tx.payload.category}
                             </span>
+                            {tx.payload.productName && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-400">·</span>
+                                <span className="text-sm font-semibold text-[#11221B]">
+                                  {tx.payload.productName}
+                                </span>
+                              </>
+                            )}
                             <span aria-hidden="true" className="text-slate-400">·</span>
                             <span className="text-sm font-medium text-slate-700">{tx.payload.blockName}</span>
                             {activeUser.role === 'pengurus' && (
@@ -1339,34 +2553,82 @@ function SawitKasWorkspace() {
         )}
 
         {activeTab === 'laporan' && (
-          <MonthlyReportView
-            report={monthlyReport}
-            availableMonths={availableMonths}
-            selectedMonthKey={selectedMonthKey}
-            onSelectMonth={setSelectedMonthKey}
-            transactions={activeReportTransactions}
-            viewerDisplayName={activeUser.displayName}
-          />
+          <div className="space-y-4">
+            {selectedFilterBlock && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-sm text-[#14532D] print:hidden">
+                <span>
+                  Laporan menampilkan keuangan khusus lokasi{' '}
+                  <strong>
+                    {selectedFilterBlock.payload.name} ({selectedFilterBlock.payload.hectares} Ha)
+                  </strong>
+                  .
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedBlockFilter('all')}
+                  className="font-bold text-[#15803D] hover:underline self-start sm:self-auto whitespace-nowrap"
+                >
+                  Tampilkan Semua Blok
+                </button>
+              </div>
+            )}
+            <MonthlyReportView
+              report={monthlyReport}
+              availableMonths={availableMonths}
+              selectedMonthKey={selectedMonthKey}
+              onSelectMonth={setSelectedMonthKey}
+              transactions={activeReportTransactions}
+              viewerDisplayName={activeUser.displayName}
+              signatories={signatories}
+            />
+          </div>
         )}
 
         {activeTab === 'profitabilitas' && (
           <HarvestProfitabilityView
             harvestItems={harvestProfitability}
             blockSummaries={blockProfitability}
+            scheduleBlocks={scopedScheduleBlocks}
+            scheduleSummaries={allBlockScheduleSummaries}
+            ownBlockIds={ownBlockIds}
             onCreateBlock={activeUser.role === 'anggota' || selectedMemberFilter === 'all' ? handleCreateBlock : undefined}
+            onUpdateBlockSchedule={handleUpdateBlockSchedule}
+            onQuickRecordActivity={handleQuickRecordActivity}
+            deviceNotifEnabled={deviceNotifEnabled}
+            deviceNotifPermission={deviceNotifPermission}
+            onToggleDeviceNotifications={handleToggleDeviceNotifications}
+            onExportCalendarEvent={handleExportCalendarEvent}
+            onExportAllCalendarEvents={handleExportAllCalendarEvents}
           />
         )}
 
         {activeTab === 'pengurus' && (
           <CoopOversightView
             viewerRole={activeUser.role}
+            viewerUid={activeUser.uid}
             isOnline={isOnline}
+            isCloudUser={isCloudUser}
             members={members}
             transactions={transactions}
             selectedMemberFilter={selectedMemberFilter}
             onSelectMemberFilter={setSelectedMemberFilter}
             onApproveMember={handleApproveMember}
             onRejectMember={handleRejectMember}
+            onDeleteMember={handleDeleteMember}
+            signatories={signatories}
+          />
+        )}
+
+        {activeTab === 'aset' && (
+          <CoopAssetsView
+            activeUser={activeUser}
+            members={members}
+            assets={coopAssets}
+            isOnline={isOnline}
+            isCloudUser={isCloudUser}
+            onSaveAsset={handleSaveCoopAsset}
+            onDeleteAsset={handleDeleteCoopAsset}
+            onUpdateMemberDues={handleUpdateMemberDues}
           />
         )}
 
@@ -1394,7 +2656,11 @@ function SawitKasWorkspace() {
       >
         <div
           className={`grid ${
-            activeUser.role === 'pengurus' ? 'grid-cols-5' : 'grid-cols-4'
+            navItems.length >= 6
+              ? 'grid-cols-6'
+              : navItems.length === 5
+                ? 'grid-cols-5'
+                : 'grid-cols-4'
           } h-16 items-center`}
         >
           {navItems.map((item) => (
@@ -1402,12 +2668,12 @@ function SawitKasWorkspace() {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-xs font-semibold transition ${
+              className={`min-h-[44px] px-0.5 flex flex-col items-center justify-center gap-0.5 text-[11px] sm:text-xs font-semibold transition ${
                 activeTab === item.id ? 'text-[#15803D]' : 'text-slate-600'
               }`}
             >
               {item.icon}
-              <span>{item.label}</span>
+              <span className="truncate max-w-full">{item.label}</span>
             </button>
           ))}
         </div>
@@ -1426,12 +2692,41 @@ function SawitKasWorkspace() {
               ? ownBlocks
               : blocks
         }
+        recentTransactions={ownTransactions}
         editingTransaction={editingTransaction}
+        initialPreset={txModalPreset}
         onClose={() => {
           setIsTxModalOpen(false);
           setEditingTransaction(null);
+          setTxModalPreset(null);
+          setReturnToTxAfterAddBlock(null);
+        }}
+        onRequestAddBlock={(draftType) => {
+          setIsTxModalOpen(false);
+          setReturnToTxAfterAddBlock(draftType);
+          setProfileInitialMode('add_block');
+          setIsProfileModalOpen(true);
         }}
         onSubmit={handleSaveTransaction}
+      />
+
+      <ProfileEditModal
+        isOpen={isProfileModalOpen}
+        isOnline={isOnline}
+        isCloudUser={isCloudUser}
+        cloudEmail={cloudAuthUser?.email ?? null}
+        activeUser={activeUser}
+        ownBlocks={ownBlocks}
+        blockSummaries={blockProfitability}
+        initialMode={profileInitialMode}
+        onClose={() => {
+          setIsProfileModalOpen(false);
+          setReturnToTxAfterAddBlock(null);
+          setProfileInitialMode('edit');
+        }}
+        onSave={handleSaveProfile}
+        onCreateBlock={handleCreateBlock}
+        onDeleteBlock={handleDeleteBlock}
       />
     </div>
   );

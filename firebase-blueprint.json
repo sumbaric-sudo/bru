@@ -53,6 +53,35 @@
           "type": "string",
           "maxLength": 200
         },
+        "committeeRole": {
+          "type": "string",
+          "enum": ["Ketua", "Wakil Ketua", "Bendahara", "Sekretaris I", "Sekretaris II", "Anggota"]
+        },
+        "monthlyDuesAmount": {
+          "type": "number"
+        },
+        "unpaidDuesMonths": {
+          "type": "integer"
+        },
+        "lastDuesPaidMonth": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 7,
+          "pattern": "^$|^[0-9]{4}-[0-9]{2}$"
+        },
+        "accessFrozen": {
+          "type": "boolean"
+        },
+        "frozenReason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "frozenAtIso": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "pattern": "^$|.{10,40}"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -253,6 +282,108 @@
         }
       },
       "required": ["txId", "memberId", "cooperativeId", "txType", "monthKey", "clientCreatedIso", "syncSource", "encryptedPayload", "createdAt", "updatedAt"]
+    },
+    "CoopTreasurer": {
+      "title": "CoopTreasurer",
+      "description": "Registry of cooperative treasurer appointed by Admin/Owner to manage assets, monthly dues, and AD/ART suspensions.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roleTitle": {
+          "type": "string",
+          "enum": ["Bendahara"]
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "roleTitle", "grantedBy", "createdAt"]
+    },
+    "CoopAsset": {
+      "title": "CoopAsset",
+      "description": "Cooperative grant assets and organizational property records.",
+      "type": "object",
+      "properties": {
+        "assetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cooperativeId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Aset Hibah", "Aset Lainnya"]
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "estimatedValue": {
+          "type": "number"
+        },
+        "quantity": {
+          "type": "integer"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "acquiredYear": {
+          "type": "integer"
+        },
+        "condition": {
+          "type": "string",
+          "enum": ["Baik", "Perlu Perawatan", "Rusak"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "recordedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recordedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["assetId", "cooperativeId", "name", "category", "source", "estimatedValue", "quantity", "unit", "acquiredYear", "condition", "notes", "recordedByUid", "recordedByName", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -267,6 +398,14 @@
     "/coopManagers/{managerId}": {
       "schema": { "$ref": "#/entities/CoopManager" },
       "description": "Authoritative cooperative manager registry for RBAC."
+    },
+    "/coopTreasurers/{treasurerId}": {
+      "schema": { "$ref": "#/entities/CoopTreasurer" },
+      "description": "Authoritative cooperative treasurer registry appointed by Admin."
+    },
+    "/coopAssets/{assetId}": {
+      "schema": { "$ref": "#/entities/CoopAsset" },
+      "description": "Cooperative grant assets and organizational assets managed by Admin and Bendahara."
     },
     "/keyVaults/{memberId}": {
       "schema": { "$ref": "#/entities/KeyVault" },

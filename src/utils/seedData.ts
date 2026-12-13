@@ -1,4 +1,5 @@
 import type {
+  CoopAssetItem,
   CoopMemberSummary,
   HarvestBlockPayload,
   PlantationTransactionPayload,
@@ -10,6 +11,9 @@ import {
 } from './crypto';
 import {
   loadMeta,
+  loadSavedCoopAssets,
+  loadSavedMembers,
+  saveCoopAssetsList,
   saveEncryptedBlock,
   saveEncryptedTransaction,
   saveKeyVaultEntry,
@@ -20,6 +24,7 @@ import {
 
 export const DEFAULT_COOP_ID = 'coop-sawit-makmur';
 export const DEFAULT_COOP_NAME = 'Koperasi Mentari Harapan Sejahtera';
+export const DEFAULT_MONTHLY_DUES_IDR = 50000;
 
 export const DEMO_MEMBERS: CoopMemberSummary[] = [
   {
@@ -28,6 +33,11 @@ export const DEMO_MEMBERS: CoopMemberSummary[] = [
     memberCode: 'KSM-014',
     cooperativeId: DEFAULT_COOP_ID,
     role: 'anggota',
+    committeeRole: 'Wakil Ketua',
+    monthlyDuesAmount: 50000,
+    unpaidDuesMonths: 0,
+    lastDuesPaidMonth: '2026-12',
+    accessFrozen: false,
     totalHectares: 6.0,
     village: 'Desa Sei Meranti, Kec. Torgamba',
   },
@@ -37,6 +47,11 @@ export const DEMO_MEMBERS: CoopMemberSummary[] = [
     memberCode: 'KSM-021',
     cooperativeId: DEFAULT_COOP_ID,
     role: 'anggota',
+    committeeRole: 'Bendahara',
+    monthlyDuesAmount: 50000,
+    unpaidDuesMonths: 0,
+    lastDuesPaidMonth: '2026-12',
+    accessFrozen: false,
     totalHectares: 4.5,
     village: 'Desa Sungai Napal, Kec. Torgamba',
   },
@@ -46,6 +61,11 @@ export const DEMO_MEMBERS: CoopMemberSummary[] = [
     memberCode: 'KSM-008',
     cooperativeId: DEFAULT_COOP_ID,
     role: 'anggota',
+    committeeRole: 'Anggota',
+    monthlyDuesAmount: 50000,
+    unpaidDuesMonths: 2,
+    lastDuesPaidMonth: '2026-09',
+    accessFrozen: false,
     totalHectares: 8.0,
     village: 'Desa Bukit Kerikil, Kec. Torgamba',
   },
@@ -55,8 +75,80 @@ export const DEMO_MEMBERS: CoopMemberSummary[] = [
     memberCode: 'PGR-001',
     cooperativeId: DEFAULT_COOP_ID,
     role: 'pengurus',
+    committeeRole: 'Ketua',
+    monthlyDuesAmount: 50000,
+    unpaidDuesMonths: 0,
+    lastDuesPaidMonth: '2026-12',
+    accessFrozen: false,
     totalHectares: 5.0,
     village: 'Kantor Koperasi Mentari Harapan Sejahtera',
+  },
+];
+
+export const DEFAULT_COOP_ASSETS: CoopAssetItem[] = [
+  {
+    assetId: 'asset-hibah-01',
+    cooperativeId: DEFAULT_COOP_ID,
+    name: 'Timbangan Jembatan & RAM Mini 10 Ton',
+    category: 'Aset Hibah',
+    source: 'Hibah Dinas Perkebunan Provinsi Riau',
+    estimatedValue: 185000000,
+    quantity: 1,
+    unit: 'Unit',
+    acquiredYear: 2024,
+    condition: 'Baik',
+    notes: 'Dipakai bersama untuk penimbangan TBS anggota sebelum pengiriman ke PKS.',
+    recordedByUid: 'pengurus-koperasi-00',
+    recordedByName: 'Bambang Sutrisno (Pengurus)',
+    updatedAtIso: '2026-12-01T08:00:00Z',
+  },
+  {
+    assetId: 'asset-hibah-02',
+    cooperativeId: DEFAULT_COOP_ID,
+    name: 'Gudang Saprotan & Penyimpanan Pupuk (12x18 m)',
+    category: 'Aset Hibah',
+    source: 'Bantuan Sarpras PSR BPDPKS',
+    estimatedValue: 240000000,
+    quantity: 1,
+    unit: 'Bangunan',
+    acquiredYear: 2023,
+    condition: 'Baik',
+    notes: 'Menyimpan stok pupuk NPK, dolomit, dan herbisida subsidi kelompok.',
+    recordedByUid: 'pengurus-koperasi-00',
+    recordedByName: 'Bambang Sutrisno (Pengurus)',
+    updatedAtIso: '2026-12-01T08:00:00Z',
+  },
+  {
+    assetId: 'asset-lain-01',
+    cooperativeId: DEFAULT_COOP_ID,
+    name: 'Angkong & Alat Lansir Kebun Kelompok',
+    category: 'Aset Lainnya',
+    source: 'Kas Iuran Wajib Anggota 2025',
+    estimatedValue: 14500000,
+    quantity: 10,
+    unit: 'Unit',
+    acquiredYear: 2025,
+    condition: 'Baik',
+    notes: 'Dipinjamkan bergilir saat rotasi panen blok gambut dan bukit.',
+    recordedByUid: 'member-siti-02',
+    recordedByName: 'Siti Aminah',
+    updatedAtIso: '2026-12-02T09:00:00Z',
+  },
+  {
+    assetId: 'asset-lain-02',
+    cooperativeId: DEFAULT_COOP_ID,
+    name: 'Mesin Pompa Air & Tangki Semprot Bermotor',
+    category: 'Aset Lainnya',
+    source: 'Swadaya Kas Koperasi',
+    estimatedValue: 22000000,
+    quantity: 4,
+    unit: 'Unit',
+    acquiredYear: 2024,
+    condition: 'Perlu Perawatan',
+    notes: 'Servis karburator berkala setiap 3 bulan oleh tim perawatan koperasi.',
+    recordedByUid: 'member-siti-02',
+    recordedByName: 'Siti Aminah',
+    updatedAtIso: '2026-12-03T10:00:00Z',
   },
 ];
 
@@ -146,6 +238,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-02',
       category: 'Penjualan TBS PKS',
+      productName: 'TBS Buah Besar (Grade A)',
       blockId: 'blk-hendra-a1',
       blockName: 'Blok A1 · Sei Meranti',
       tbsWeightKg: 4280,
@@ -166,6 +259,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-03',
       category: 'Upah Panen & Muat',
+      productName: 'Upah Panen Dodos & Lansir Angkong',
       blockId: 'blk-hendra-a1',
       blockName: 'Blok A1 · Sei Meranti',
       itemQuantity: '4.28 Ton (Dodos + Lansir Angkong)',
@@ -182,9 +276,19 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-05',
       category: 'Pupuk & Nutrisi',
+      productName: 'NPK 13-6-27-4+0.65B',
       blockId: 'blk-hendra-b2',
       blockName: 'Blok B2 · Sungai Napal',
-      itemQuantity: '12 Sak NPK Phonska 15-15-15 (600 kg)',
+      itemQuantity: '12 Sak NPK 13-6-27-4+0.65B',
+      lineItems: [
+        {
+          productName: 'NPK 13-6-27-4+0.65B',
+          quantity: 12,
+          unit: 'Sak',
+          unitPrice: 260000,
+          subtotal: 3120000,
+        },
+      ],
       workerCount: 2,
       netAmount: 3120000,
       counterparty: 'Gudang Saprotan Koperasi',
@@ -198,6 +302,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-07',
       category: 'Penjualan TBS Pengepul',
+      productName: 'TBS Matang Normal',
       blockId: 'blk-hendra-b2',
       blockName: 'Blok B2 · Sungai Napal',
       tbsWeightKg: 2650,
@@ -218,9 +323,19 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-08',
       category: 'Herbisida & Perawatan',
+      productName: 'Herbisida Paraquat',
       blockId: 'blk-hendra-a1',
       blockName: 'Blok A1 · Sei Meranti',
-      itemQuantity: '8 Liter Parakuat + Semprot Piringan',
+      itemQuantity: '8 Liter Herbisida Paraquat',
+      lineItems: [
+        {
+          productName: 'Herbisida Paraquat',
+          quantity: 8,
+          unit: 'Liter',
+          unitPrice: 120000,
+          subtotal: 960000,
+        },
+      ],
       workerCount: 2,
       netAmount: 960000,
       counterparty: 'Toko Tani Harapan',
@@ -235,6 +350,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-11-12',
       category: 'Penjualan TBS PKS',
+      productName: 'TBS Matang Normal',
       blockId: 'blk-hendra-a1',
       blockName: 'Blok A1 · Sei Meranti',
       tbsWeightKg: 3950,
@@ -255,6 +371,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-11-26',
       category: 'Penjualan TBS PKS',
+      productName: 'TBS Matang Normal + Brondolan',
       blockId: 'blk-hendra-b2',
       blockName: 'Blok B2 · Sungai Napal',
       tbsWeightKg: 2420,
@@ -275,6 +392,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-11-14',
       category: 'Upah Panen & Muat',
+      productName: 'Upah Panen & Muat Truk',
       blockId: 'blk-hendra-a1',
       blockName: 'Blok A1 · Sei Meranti',
       itemQuantity: '6.37 Ton Panen + Bongkar',
@@ -291,6 +409,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-11-18',
       category: 'Transport & Solar',
+      productName: 'Solar Lansir & Sewa Excavator Mini',
       blockId: 'blk-hendra-b2',
       blockName: 'Blok B2 · Sungai Napal',
       itemQuantity: 'Perbaikan Jalan Kebun & Solar Lansir',
@@ -307,6 +426,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-10-18',
       category: 'Penjualan TBS PKS',
+      productName: 'TBS Buah Besar (Grade A)',
       blockId: 'blk-hendra-a1',
       blockName: 'Blok A1 · Sei Meranti',
       tbsWeightKg: 5820,
@@ -327,9 +447,26 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-10-20',
       category: 'Pupuk & Nutrisi',
+      productName: 'Dolomit + KCL / MOP Mahkota',
       blockId: 'blk-hendra-a1',
       blockName: 'Blok A1 · Sei Meranti',
-      itemQuantity: '15 Sak Dolomit & KCL',
+      itemQuantity: '10 Sak Dolomit + 5 Sak KCL / MOP Mahkota',
+      lineItems: [
+        {
+          productName: 'Dolomit',
+          quantity: 10,
+          unit: 'Sak',
+          unitPrice: 95000,
+          subtotal: 950000,
+        },
+        {
+          productName: 'KCL / MOP Mahkota',
+          quantity: 5,
+          unit: 'Sak',
+          unitPrice: 660000,
+          subtotal: 3300000,
+        },
+      ],
       netAmount: 4250000,
       counterparty: 'Gudang Saprotan Koperasi',
       notes: 'Aplikasi kapur dolomit & KCL.',
@@ -343,6 +480,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-04',
       category: 'Penjualan TBS PKS',
+      productName: 'TBS Matang Normal',
       blockId: 'blk-siti-c1',
       blockName: 'Blok C1 · Napal Barat',
       tbsWeightKg: 3890,
@@ -363,6 +501,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-06',
       category: 'Upah Panen & Muat',
+      productName: 'Upah Panen & Tunas Pelepah',
       blockId: 'blk-siti-c1',
       blockName: 'Blok C1 · Napal Barat',
       itemQuantity: '3.89 Ton + Tunas Pelepah',
@@ -379,6 +518,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-05',
       category: 'Penjualan TBS PKS',
+      productName: 'TBS Buah Besar (Grade A)',
       blockId: 'blk-darmawan-d1',
       blockName: 'Blok D1 · Bukit Kerikil',
       tbsWeightKg: 7140,
@@ -399,6 +539,7 @@ const SEED_TRANSACTIONS: SeedTxSpec[] = [
     payload: {
       dateIso: '2026-12-06',
       category: 'Pupuk & Nutrisi',
+      productName: 'Pupuk Urea + KCL / MOP',
       blockId: 'blk-darmawan-d1',
       blockName: 'Blok D1 · Bukit Kerikil',
       itemQuantity: '24 Sak Urea + MOP',
@@ -421,11 +562,68 @@ export function ensureEncryptedSeedVault(): Promise<void> {
   return seedInFlight;
 }
 
+async function backfillMissingCoopFields(): Promise<void> {
+  const savedMembers = await loadSavedMembers();
+  if (savedMembers.length > 0) {
+    let changed = false;
+    const demoMap = new Map(DEMO_MEMBERS.map((d) => [d.uid, d]));
+    const updated = savedMembers.map((m) => {
+      const demo = demoMap.get(m.uid);
+      const nextCommitteeRole =
+        m.committeeRole ?? demo?.committeeRole ?? (m.role === 'pengurus' ? 'Ketua' : 'Anggota');
+      const nextMonthlyDues =
+        typeof m.monthlyDuesAmount === 'number' ? m.monthlyDuesAmount : DEFAULT_MONTHLY_DUES_IDR;
+      const nextUnpaid =
+        typeof m.unpaidDuesMonths === 'number'
+          ? m.unpaidDuesMonths
+          : (demo?.unpaidDuesMonths ?? 0);
+      const nextLastPaid = m.lastDuesPaidMonth ?? demo?.lastDuesPaidMonth ?? '2026-12';
+      const nextFrozen = typeof m.accessFrozen === 'boolean' ? m.accessFrozen : false;
+
+      if (
+        m.committeeRole !== nextCommitteeRole ||
+        m.monthlyDuesAmount !== nextMonthlyDues ||
+        m.unpaidDuesMonths !== nextUnpaid ||
+        m.lastDuesPaidMonth !== nextLastPaid ||
+        m.accessFrozen !== nextFrozen
+      ) {
+        changed = true;
+        return {
+          ...m,
+          committeeRole: nextCommitteeRole,
+          monthlyDuesAmount: nextMonthlyDues,
+          unpaidDuesMonths: nextUnpaid,
+          lastDuesPaidMonth: nextLastPaid,
+          accessFrozen: nextFrozen,
+        };
+      }
+      return m;
+    });
+    if (changed) {
+      await saveMembersList(updated);
+    }
+  }
+
+  const savedAssets = await loadSavedCoopAssets();
+  if (savedAssets.length === 0) {
+    const assetSeeded = await loadMeta<boolean>('coop_assets_seeded_v1');
+    if (!assetSeeded) {
+      await saveCoopAssetsList(DEFAULT_COOP_ASSETS);
+      await saveMeta('coop_assets_seeded_v1', true);
+    }
+  }
+}
+
 async function runSeedVaultOnce(): Promise<void> {
   const seeded = await loadMeta<boolean>('vault_seeded_v1');
-  if (seeded) return;
+  if (seeded) {
+    await backfillMissingCoopFields();
+    return;
+  }
 
   await saveMembersList(DEMO_MEMBERS);
+  await saveCoopAssetsList(DEFAULT_COOP_ASSETS);
+  await saveMeta('coop_assets_seeded_v1', true);
 
   const memberKeys = new Map<string, CryptoKey>();
   for (const member of DEMO_MEMBERS) {
